@@ -17,6 +17,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.net.URLEncoder
+import java.time.LocalDate
 import java.util.concurrent.TimeUnit
 
 /** A button a plugin puts on one of its items. Tapping it posts {item, action: id, args} to the plugin. */
@@ -147,6 +148,43 @@ data class Upcoming(
     val items: List<UpcomingItem> = emptyList(),
     val waiting_for: List<WaitingFor> = emptyList(),
 )
+
+/** One workflow run on the calendar: a lightweight row, no steps. */
+@Serializable
+data class CalendarRun(
+    val id: Long,
+    val workflow_id: String,
+    val trigger: String,
+    val status: String,
+    val started_at: String,
+    val finished_at: String? = null,
+)
+
+@Serializable
+data class ChatReplies(val count: Int = 0, val failed: Int = 0)
+
+@Serializable
+data class FiredReminder(
+    val at: String,
+    val plugin: String? = null,
+    val key: String? = null,
+    val level: String? = null,
+    val text: String? = null,
+)
+
+/** One local date of /calendar: history for past days, [upcoming] for future ones, both for today. */
+@Serializable
+data class CalendarDay(
+    val date: String,
+    val runs: List<CalendarRun> = emptyList(),
+    val chat_replies: ChatReplies = ChatReplies(),
+    val reminders_fired: List<FiredReminder> = emptyList(),
+    val upcoming: List<UpcomingItem> = emptyList(),
+)
+
+/** [timezone] and [today] are the server's: they decide which day is today, not the phone's clock. */
+@Serializable
+data class CalendarRange(val timezone: String, val today: String, val days: List<CalendarDay> = emptyList())
 
 @Serializable
 data class ClaudeRunSummary(
@@ -522,6 +560,9 @@ class Api(private val prefs: Prefs) {
 
     suspend fun upcoming(hours: Int = 48): Upcoming =
         json.decodeFromString(call("GET", "/timeline/upcoming?hours=$hours"))
+
+    suspend fun calendar(from: LocalDate, to: LocalDate): CalendarRange =
+        json.decodeFromString(call("GET", "/calendar?from=$from&to=$to"))
 
     suspend fun activity(
         cursor: String? = null,
