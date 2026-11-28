@@ -324,6 +324,90 @@ describe("Assistant against a fake control", () => {
     expect(m.text.length).toBeLessThan(260);
     expect(m.text).toMatch(/^Sorry, I couldn't answer that \(x+\)\.$/);
   });
+
+  /** An agent whose runs stay open until released, recording each request. */
+  function gated() {
+    const f = fake();
+    const runs: { req: RunRequest; release: () => void }[] = [];
+    f.agent.run = (req: RunRequest) =>
+      new Promise((resolve) => runs.push({ req, release: () => resolve({ runId: null, status: "ok", messagesSent: 1 }) }));
+    const assistant = new Assistant(f.agent, f.control);
+    const tick = () => new Promise((r) => setImmediate(r));
+    return { ...f, runs, assistant, tick };
+  }
+
+  it("answers one message at a time per conversation, batching what arrived meanwhile into one run", async () => {
+    const { calls, runs, assistant, tick } = gated();
+    const first = assistant.reply(1, 10, "dishes done");
+    const second = assistant.reply(1, 11, "and the bins");
+    const third = assistant.reply(1, 12, "oh and laundry");
+    await tick();
+    expect(runs).toHaveLength(1);
+    expect(runs[0].req).toMatchObject({ exclude_message_ids: [10] });
+    expect(runs[0].req.prompt).toContain('The user wrote: "dishes done"');
+    // Queued messages stay unpicked until the run answering them starts.
+    expect(calls.filter((c) => c[0] === "picked")).toEqual([["picked", 10]]);
+
+    runs[0].release();
+    await tick();
+    expect(runs).toHaveLength(2);
+    expect(runs[1].req).toMatchObject({ exclude_message_ids: [11, 12] });
+    expect(runs[1].req.prompt).toContain('answer them together:\n- "and the bins"\n- "oh and laundry"');
+    expect(calls.filter((c) => c[0] === "picked")).toEqual([["picked", 10], ["picked", 11], ["picked", 12]]);
+
+    runs[1].release();
+    await Promise.all([first, second, third]);
+    expect(runs).toHaveLength(2);
+    // Idle again: the next message starts its own run straight away.
+    void assistant.reply(1, 13, "thanks");
+    await tick();
+    expect(runs).toHaveLength(3);
+    runs[2].release();
+  });
+
+  it("runs different conversations side by side", async () => {
+    const { runs, assistant, tick } = gated();
+    void assistant.reply(1, 10, "a");
+    void assistant.reply(2, 20, "b");
+    await tick();
+    expect(runs.map((r) => r.req.conversation_id)).toEqual([1, 2]);
+    for (const r of runs) r.release();
+  });
+
+  it("still answers queued messages after a failed run", async () => {
+    const { agent, control } = fake();
+    const conv = agent["deps"].db.createConversation();
+    const prompts: string[] = [];
+    agent.run = async (req: RunRequest) => {
+      prompts.push(req.prompt);
+      if (prompts.length === 1) {
+        await new Promise((r) => setImmediate(r));
+        throw new Error("boom");
+      }
+      return { runId: null, status: "ok", messagesSent: 1 };
+    };
+    const assistant = new Assistant(agent, control);
+    await Promise.all([assistant.reply(conv.id, 1, "first"), assistant.reply(conv.id, 2, "second")]);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain('The user wrote: "second"');
+    expect(agent["deps"].db.conversationMessages(conv.id).map((m) => m.text)).toEqual(["Sorry, I couldn't answer that (boom)."]);
+  });
+});
+
+describe("quick messages over HTTP", () => {
+  it("two messages sent back to back get one run each, the second seeing the first reply", async () => {
+    const s = setup({ store: true, script: [send("a", "Dishes marked done."), done(), send("b", "Bins too."), done()] });
+    const headers = await pair(s.app);
+    const one = (await post(s, headers, { text: "dishes done" })).json();
+    await post(s, headers, { text: "and the bins", conversation_id: one.conversation_id });
+    await s.engine.idle();
+    const chatRuns = s.db.recentRuns().filter((r) => r.kind === "chat");
+    expect(chatRuns).toHaveLength(2);
+    const second = JSON.stringify(s.claude.requests[2].messages[0].content);
+    expect(second).toContain("Jeeves: Dishes marked done.");
+    expect(second).toContain('The user wrote: \\"and the bins\\"');
+    expect(s.db.conversationMessages(one.conversation_id).map((m) => m.text).sort()).toEqual(["Bins too.", "Dishes marked done.", "and the bins", "dishes done"]);
+  });
 });
 
 describe("the CLI path", () => {

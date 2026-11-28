@@ -102,7 +102,9 @@ follow-ups, reminders and the workflow tools, and it can run a workflow, explain
 didn't run, list and cancel paused runs and pending follow-ups, and enable or disable workflows.
 It acts, then tells you what it did; it doesn't ask for confirmation first. Chat runs don't count
 toward `max_runs_per_day`. Replying to a message a workflow sent continues that thread with the PA,
-which is told which workflow started it. An optional block in `jeeves.yaml` tunes it (Settings shows
+which is told which workflow started it. It answers one message at a time per conversation: send
+several while it's working and they're answered together in one reply once it's done (each turns
+blue when its turn starts). An optional block in `jeeves.yaml` tunes it (Settings shows
 it read-only):
 
 ```yaml

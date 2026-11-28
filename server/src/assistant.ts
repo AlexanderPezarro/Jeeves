@@ -35,20 +35,60 @@ function reasonOf(e: unknown): string {
   return (e instanceof Error ? e.message : String(e)).slice(0, 200);
 }
 
+interface Pending {
+  id: number;
+  text: string;
+}
+
 /** Jeeves, the chat's built-in personal assistant. Chat messages are answered here, not by a workflow. */
 export class Assistant {
+  /** Per conversation: messages waiting for a run, and the loop answering them (absent when idle). */
+  private readonly queues = new Map<number, { pending: Pending[]; loop: Promise<void> }>();
+
   constructor(
     private readonly agent: Agent,
     private readonly control: WorkflowControl,
     private readonly runWaitMs = RUN_WAIT_MS,
   ) {}
 
-  /** Answers one incoming chat message. Never throws: a failure becomes an apology in the conversation. */
-  async reply(conversationId: number, messageId: number, text: string): Promise<void> {
-    // First, so the app shows the message as picked up even if the run fails.
-    this.control.markPickedUp(messageId);
+  /**
+   * Answers an incoming chat message. One run at a time per conversation: a message that arrives
+   * while Jeeves is answering waits, and everything that arrived meanwhile is answered together by
+   * one run afterwards, which sees the earlier reply in its history. Resolves once the message has
+   * been answered. Never throws: a failure becomes an apology in the conversation.
+   */
+  reply(conversationId: number, messageId: number, text: string): Promise<void> {
+    const busy = this.queues.get(conversationId);
+    if (busy) {
+      busy.pending.push({ id: messageId, text });
+      return busy.loop;
+    }
+    const q = { pending: [{ id: messageId, text }], loop: Promise.resolve() };
+    this.queues.set(conversationId, q);
+    q.loop = (async () => {
+      try {
+        while (q.pending.length) {
+          const batch = q.pending.splice(0);
+          // answer() only throws if even the apology can't be stored; keep serving the queue regardless.
+          await this.answer(conversationId, batch).catch((e) => console.error(`Chat reply in conversation ${conversationId} failed`, e));
+        }
+      } finally {
+        this.queues.delete(conversationId);
+      }
+    })();
+    return q.loop;
+  }
+
+  /** One chat run answering `batch` (oldest first). */
+  private async answer(conversationId: number, batch: Pending[]): Promise<void> {
+    // First, so the app shows the messages as picked up even if the run fails.
+    for (const m of batch) this.control.markPickedUp(m.id);
     const cfg = this.control.assistantConfig();
     const source = this.control.conversationSource(conversationId);
+    const wrote =
+      batch.length === 1
+        ? `The user wrote: ${JSON.stringify(batch[0].text)}`
+        : `The user wrote these messages in a row; answer them together:\n${batch.map((m) => `- ${JSON.stringify(m.text)}`).join("\n")}`;
     let failure: string | null = null;
     let runId: number | null = null;
     try {
@@ -56,10 +96,10 @@ export class Assistant {
         kind: "chat",
         conversation_id: conversationId,
         history: true,
-        exclude_message_id: messageId,
+        exclude_message_ids: batch.map((m) => m.id),
         workflows: true,
         extraTools: this.tools(),
-        prompt: `${PA_PROMPT}\n\nThe user wrote: ${JSON.stringify(text)}`,
+        prompt: `${PA_PROMPT}\n\n${wrote}`,
         model: cfg.model,
         effort: cfg.effort,
         instructions: cfg.instructions,
@@ -72,7 +112,7 @@ export class Assistant {
       failure = reasonOf(e);
     }
     if (failure !== null) {
-      console.warn(`Chat reply to message ${messageId} failed: ${failure}`);
+      console.warn(`Chat reply to message(s) ${batch.map((m) => m.id).join(", ")} failed: ${failure}`);
       await this.agent.sendMessage(`Sorry, I couldn't answer that (${failure}).`, [], runId, { conversation_id: conversationId });
     }
   }

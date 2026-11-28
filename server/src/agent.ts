@@ -74,8 +74,8 @@ export interface RunRequest {
   history?: boolean;
   /** The conversation this run belongs to. Absent: the run's workflow run decides, creating one on its first message. */
   conversation_id?: number;
-  /** The incoming chat message, already in the prompt, so history leaves it out. */
-  exclude_message_id?: number;
+  /** The incoming chat messages, already in the prompt, so history leaves them out. */
+  exclude_message_ids?: number[];
   rule_id?: string;
   event_id?: number;
   workflow_run_id?: number;
@@ -394,7 +394,8 @@ export class Agent {
     const history =
       req.history && conversationId
         ? db
-            .conversationMessages(conversationId, { excludeId: req.exclude_message_id })
+            .conversationMessages(conversationId)
+            .filter((m) => !req.exclude_message_ids?.includes(m.id))
             .map((m) => `${m.direction === "in" ? "User" : "Jeeves"}: ${m.text}`)
             .join("\n")
         : "";
