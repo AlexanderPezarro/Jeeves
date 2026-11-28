@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { WorkflowInput } from "./config.js";
 import { McpPluginHost } from "./plugins.js";
 import { pair, reply, setup, toolUse } from "./testkit.js";
-import { activityFeed, describeTrigger, health, upcoming } from "./timeline.js";
+import { activityFeed, calendar, describeTrigger, health, upcoming, upcomingBetween } from "./timeline.js";
 
 const WEEKEND: WorkflowInput = {
   id: "weekend-morning",
@@ -74,6 +74,127 @@ describe("timeline: upcoming", () => {
     expect(t.waiting_for).toEqual([
       { workflow_id: "laundry", enabled: true, event: "todo.task_started", description: 'Todo reports task started when event.chore_id is "laundry"' },
     ]);
+  });
+});
+
+describe("timeline: calendar", () => {
+  const NOW = new Date("2026-11-14T12:00:00Z");
+  const TWICE: WorkflowInput = { id: "twice", cooldown: 0, triggers: [{ schedule: "0 9,18 * * *" }], steps: [{ id: "m", message: { text: "Hi" } }] };
+  const run = (s: ReturnType<typeof setup>, o: { at: string; date: string; status?: "ok" | "failed"; trigger?: "event" | "schedule" | "simulate"; dry?: boolean; event?: string }) => {
+    const at = new Date(o.at);
+    const eventId = o.event ? s.db.insertEvent(o.event, {}, null, at).id : null;
+    const id = s.db.startWorkflowRun({ workflow_id: "twice", trigger: o.trigger ?? "schedule", event_id: eventId, dry_run: o.dry ?? false, definition: {}, local_date: o.date }, at);
+    s.db.finishWorkflowRun(id, o.status ?? "ok", null, new Date(at.getTime() + 1000));
+    return id;
+  };
+  const day = (c: ReturnType<typeof calendar>, d: string) => c.days.find((x) => x.date === d)!;
+
+  it("splits today at now: past runs, upcoming slots after now", () => {
+    const s = setup({ workflows: [TWICE], clock: { now: NOW } });
+    run(s, { at: "2026-11-14T09:00:00Z", date: "2026-11-14" });
+    run(s, { at: "2026-11-13T09:00:00Z", date: "2026-11-13" });
+    const c = calendar(deps(s), "2026-11-12", "2026-11-16", NOW);
+    expect(c).toMatchObject({ timezone: "Europe/London", today: "2026-11-14" });
+    expect(c.days.map((d) => d.date)).toEqual(["2026-11-12", "2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16"]);
+    const today = day(c, "2026-11-14");
+    expect(today.runs).toHaveLength(1);
+    expect(today.runs[0]).toMatchObject({ workflow_id: "twice", trigger: "schedule", status: "ok" });
+    expect(today.upcoming.map((i) => i.at)).toEqual(["2026-11-14T18:00:00.000Z"]);
+    const yesterday = day(c, "2026-11-13");
+    expect(yesterday.runs).toHaveLength(1);
+    expect(yesterday.upcoming).toEqual([]);
+    expect(day(c, "2026-11-15").runs).toEqual([]);
+    expect(day(c, "2026-11-15").upcoming.map((i) => i.at)).toEqual(["2026-11-15T09:00:00.000Z", "2026-11-15T18:00:00.000Z"]);
+  });
+
+  it("folds chat replies into a count and keeps them out of runs", () => {
+    const s = setup({ workflows: [TWICE], clock: { now: NOW } });
+    run(s, { at: "2026-11-13T10:00:00Z", date: "2026-11-13", trigger: "event", event: "message.received" });
+    run(s, { at: "2026-11-13T11:00:00Z", date: "2026-11-13", trigger: "event", event: "message.received", status: "failed" });
+    run(s, { at: "2026-11-13T12:00:00Z", date: "2026-11-13", trigger: "event", event: "wifi.connected" });
+    const d = day(calendar(deps(s), "2026-11-13", "2026-11-13", NOW), "2026-11-13");
+    expect(d.chat_replies).toEqual({ count: 2, failed: 1 });
+    expect(d.runs.map((r) => r.trigger)).toEqual(["event"]);
+    expect(d.runs).toHaveLength(1);
+  });
+
+  it("excludes dry runs and simulated runs", () => {
+    const s = setup({ workflows: [TWICE], clock: { now: NOW } });
+    run(s, { at: "2026-11-13T10:00:00Z", date: "2026-11-13", dry: true });
+    run(s, { at: "2026-11-13T11:00:00Z", date: "2026-11-13", trigger: "simulate" });
+    run(s, { at: "2026-11-13T12:00:00Z", date: "2026-11-13", trigger: "event", event: "message.received", dry: true });
+    const d = day(calendar(deps(s), "2026-11-13", "2026-11-13", NOW), "2026-11-13");
+    expect(d.runs).toEqual([]);
+    expect(d.chat_replies).toEqual({ count: 0, failed: 0 });
+  });
+
+  it("lists fired reminders with level, plugin and text", async () => {
+    const plugins = [{ name: "todo", url: "http://127.0.0.1:1/mcp", token_env: "TODO_TOKEN" }];
+    const host = new McpPluginHost(plugins, { env: { TODO_TOKEN: "todo-token" } });
+    const s = setup({ store: true, globals: { plugins }, plugins: host, clock: { now: NOW } });
+    const headers = { authorization: "Bearer todo-token" };
+    const put = await s.app.inject({
+      method: "PUT",
+      url: "/plugin-reminders/timer:3:1",
+      headers,
+      payload: { at: new Date(NOW.getTime() + 600_000).toISOString(), level: "alarm", text: "Move it" },
+    });
+    expect(put.statusCode).toBe(200);
+    s.clock.now = new Date(NOW.getTime() + 11 * 60_000);
+    await s.engine.runDueJobs();
+    const d = day(calendar(deps(s), "2026-11-14", "2026-11-14", s.clock.now), "2026-11-14");
+    expect(d.reminders_fired).toEqual([{ at: "2026-11-14T12:11:00.000Z", plugin: "todo", key: "timer:3:1", level: "alarm", text: "Move it" }]);
+    expect(d.upcoming.filter((i) => i.kind === "reminder")).toEqual([]);
+  });
+
+  it("covers a 30-day hourly schedule without the old 200-slot cut-off", () => {
+    const hourly: WorkflowInput = { id: "hourly", cooldown: 0, triggers: [{ schedule: "0 * * * *" }], steps: [{ id: "m", message: { text: "Hi" } }] };
+    const s = setup({ workflows: [hourly], clock: { now: NOW } });
+    const started = Date.now();
+    const c = calendar(deps(s), "2026-11-14", "2026-12-13", NOW);
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(c.days).toHaveLength(30);
+    expect(day(c, "2026-11-20").upcoming).toHaveLength(24);
+    expect(day(c, "2026-12-13").upcoming).toHaveLength(24);
+    expect(day(c, "2026-11-14").upcoming).toHaveLength(11);
+  });
+
+  it("gives virtual-fire cooldowns the same answer for a window that starts later", () => {
+    const s = setup({ workflows: [{ ...WEEKEND, triggers: [{ schedule: "0 9,12 * * sat,sun" }] }] });
+    const all = upcomingBetween(deps(s), SATURDAY_EARLY, new Date("2026-11-16T00:00:00Z"), SATURDAY_EARLY);
+    const later = upcomingBetween(deps(s), new Date("2026-11-14T10:00:00Z"), new Date("2026-11-16T00:00:00Z"), SATURDAY_EARLY);
+    expect(later).toEqual(all.filter((i) => i.at >= "2026-11-14T10:00:00.000Z"));
+    expect(later.map((i) => (i as { status: string }).status)).toEqual(["will_skip", "will_run", "will_skip"]);
+  });
+
+  it("keeps upcoming() identical to upcomingBetween() over the same window, overdue jobs included", async () => {
+    const s = setup({
+      clock: { now: FRIDAY_EVENING },
+      workflows: [
+        WEEKEND,
+        { id: "laundry", cooldown: 0, triggers: [{ event: "todo.task_started" }], steps: [{ id: "pause", wait: { minutes: 75 } }, { id: "nudge", message: { text: "Dryer" } }] },
+      ],
+    });
+    s.engine.handleEvent("todo.task_started", {}, null);
+    await s.engine.idle();
+    s.db.addJob(new Date("2026-11-13T20:00:00Z"), "followup", { message: "Check the oven" });
+    s.db.addJob(new Date("2026-11-13T18:00:00Z"), "followup", { message: "Overdue" });
+    const end = new Date(FRIDAY_EVENING.getTime() + 48 * 3600_000);
+    const items = upcoming(deps(s), 48, FRIDAY_EVENING).items;
+    expect(items).toEqual(upcomingBetween(deps(s), FRIDAY_EVENING, end, FRIDAY_EVENING));
+    expect(items.map((i) => i.kind)).toEqual(["followup", "followup", "wait", "schedule", "schedule"]);
+    expect(items[0]).toMatchObject({ message: "Overdue" });
+    // A window starting in the future drops overdue jobs; a past `from` keeps them.
+    expect(upcomingBetween(deps(s), new Date("2026-11-14T00:00:00Z"), end, FRIDAY_EVENING).map((i) => i.kind)).toEqual(["schedule", "schedule"]);
+    expect(upcomingBetween(deps(s), new Date("2026-11-01T00:00:00Z"), end, FRIDAY_EVENING)).toEqual(items);
+  });
+
+  it("puts overdue jobs on today in the calendar", () => {
+    const s = setup({ workflows: [], clock: { now: NOW } });
+    s.db.addJob(new Date("2026-11-13T20:00:00Z"), "followup", { message: "Overdue" });
+    const c = calendar(deps(s), "2026-11-12", "2026-11-15", NOW);
+    expect(day(c, "2026-11-14").upcoming).toHaveLength(1);
+    expect(day(c, "2026-11-13").upcoming).toEqual([]);
   });
 });
 
@@ -238,6 +359,23 @@ describe("observability API", () => {
     expect(tools.tools.find((t: { name: string }) => t.name === "todo__get_chore").read_only).toBe(true);
     const types = (await s.app.inject({ method: "GET", url: "/event-types", headers })).json();
     expect(types.event_types).toEqual(expect.arrayContaining(["wifi.connected", "manual.plan"]));
+  });
+
+  it("serves /calendar and validates its range", async () => {
+    const s = setup({ workflows: [WEEKEND] });
+    const headers = await pair(s.app);
+    const ok = await s.app.inject({ method: "GET", url: "/calendar?from=2026-11-01&to=2026-11-30", headers });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ timezone: "Europe/London", today: "2026-11-14" });
+    expect(ok.json().days).toHaveLength(30);
+    for (const q of ["from=2026-11-01", "from=nope&to=2026-11-30", "from=2026-02-30&to=2026-03-02", "from=2026-11-30&to=2026-11-01", "from=2026-11-01&to=2027-02-01"]) {
+      const res = await s.app.inject({ method: "GET", url: `/calendar?${q}`, headers });
+      expect(res.statusCode, q).toBe(400);
+      expect(res.json().error).toBe("validation");
+    }
+    const edge = await s.app.inject({ method: "GET", url: "/calendar?from=2026-11-01&to=2027-01-01", headers });
+    expect(edge.statusCode).toBe(200);
+    expect((await s.app.inject({ method: "GET", url: "/calendar?from=2026-11-01&to=2027-01-02", headers })).statusCode).toBe(400);
   });
 
   it("tracks plugin reachability and reports transitions", async () => {

@@ -2,10 +2,11 @@ import { Cron } from "croner";
 import { describeCondition } from "./conditions.js";
 import { isSchedule, ssidList, type ConfigSource, type Step, type Trigger, type Workflow } from "./config.js";
 import type { ConfigStore } from "./configstore.js";
-import type { Db, EventRow, ReminderPayload, StepRunRow, WorkflowRunRow } from "./db.js";
+import type { Db, EventRow, ReminderPayload, RunTrigger, StepRunRow, WorkflowRunRow, WorkflowRunStatus } from "./db.js";
+import { CHAT_EVENT } from "./engine.js";
 import type { PluginHost } from "./plugins.js";
 import { nextPath, RESUME_JOB, stepAt } from "./runner.js";
-import { localTime } from "./time.js";
+import { fromLocal, localTime } from "./time.js";
 import { blockReason, scheduleEventType } from "./triggers.js";
 
 // ---------------------------------------------------------------------------
@@ -91,12 +92,23 @@ export interface TimelineDeps {
 const hasClaudeStep = (steps: Step[]): boolean =>
   steps.some((s) => "claude" in s || ("if" in s && (hasClaudeStep(s.then) || hasClaudeStep(s.else ?? []))));
 
-export function upcoming({ db, config }: TimelineDeps, hours = 48, now = new Date()): { from: string; to: string; items: UpcomingItem[]; waiting_for: WaitingFor[] } {
+/** Most schedule slots generated per trigger, so an every-minute cron over a long range cannot stall a request. */
+const MAX_SLOTS_PER_TRIGGER = 10_000;
+
+/**
+ * Everything Jeeves will do in [max(from, now), to]: schedule fires, waits, follow-ups and reminders.
+ * Overdue jobs that haven't run yet are kept, unless `from` is in the future.
+ */
+export function upcomingBetween({ db, config }: TimelineDeps, from: Date, to: Date, now = new Date()): UpcomingItem[] {
   const cfg = config.current;
-  const end = new Date(now.getTime() + hours * 3600_000);
+  const end = to;
   const today = localTime(now, cfg.timezone).date;
   const capped = db.runsOn(today) >= cfg.max_runs_per_day;
   const items: UpcomingItem[] = [];
+  const inWindow = (at: string) => {
+    const t = new Date(at);
+    return t <= end && !(t < from && from > now);
+  };
 
   // Future fires change later cooldown checks, so pre-check slots in time order with virtual fires.
   const virtualFires = new Map<string, { fired_at: string; local_date: string }>();
@@ -118,9 +130,11 @@ export function upcoming({ db, config }: TimelineDeps, hours = 48, now = new Dat
       } catch {
         continue;
       }
-      for (const at of cron.nextRuns(200, now)) {
-        if (at > end) break;
+      // Walk from `now` (not `from`) so the virtual-fire cooldown pass sees every earlier fire.
+      let at = cron.nextRun(now);
+      for (let n = 0; at && at <= end && n < MAX_SLOTS_PER_TRIGGER; n++) {
         slots.push({ at, wf, trigger: t });
+        at = cron.nextRun(at);
       }
       cron.stop();
     }
@@ -133,6 +147,7 @@ export function upcoming({ db, config }: TimelineDeps, hours = 48, now = new Dat
     let status: UpcomingStatus = reason === null ? "will_run" : reason === "disabled" ? "disabled" : "will_skip";
     if (status === "will_run" && capped && local.date === today && hasClaudeStep(wf.steps)) status = "cap_reached";
     if (status === "will_run") virtualFires.set(wf.id, { fired_at: at.toISOString(), local_date: local.date });
+    if (at < from) continue;
     items.push({
       kind: "schedule",
       at: at.toISOString(),
@@ -144,7 +159,7 @@ export function upcoming({ db, config }: TimelineDeps, hours = 48, now = new Dat
   }
 
   for (const job of db.pendingJobs(RESUME_JOB)) {
-    if (new Date(job.run_at) > end) continue;
+    if (!inWindow(job.run_at)) continue;
     const run = db.getWorkflowRun(Number(job.payload.workflow_run_id));
     if (!run) continue;
     const steps = (run.definition as Workflow).steps;
@@ -161,7 +176,7 @@ export function upcoming({ db, config }: TimelineDeps, hours = 48, now = new Dat
   }
 
   for (const job of db.pendingJobs("followup")) {
-    if (new Date(job.run_at) > end) continue;
+    if (!inWindow(job.run_at)) continue;
     items.push({
       kind: "followup",
       at: job.run_at,
@@ -173,7 +188,7 @@ export function upcoming({ db, config }: TimelineDeps, hours = 48, now = new Dat
   }
 
   for (const job of db.pendingJobs("reminder")) {
-    if (new Date(job.run_at) > end) continue;
+    if (!inWindow(job.run_at)) continue;
     const p = job.payload as unknown as ReminderPayload;
     items.push({
       kind: "reminder",
@@ -188,6 +203,13 @@ export function upcoming({ db, config }: TimelineDeps, hours = 48, now = new Dat
   }
 
   items.sort((a, b) => a.at.localeCompare(b.at));
+  return items;
+}
+
+export function upcoming({ db, config }: TimelineDeps, hours = 48, now = new Date()): { from: string; to: string; items: UpcomingItem[]; waiting_for: WaitingFor[] } {
+  const cfg = config.current;
+  const end = new Date(now.getTime() + hours * 3600_000);
+  const items = upcomingBetween({ db, config }, now, end, now);
 
   const waiting_for: WaitingFor[] = [];
   for (const wf of cfg.workflows) {
@@ -197,6 +219,75 @@ export function upcoming({ db, config }: TimelineDeps, hours = 48, now = new Dat
     }
   }
   return { from: now.toISOString(), to: end.toISOString(), items, waiting_for };
+}
+
+// ---------------------------------------------------------------------------
+// Calendar
+
+export interface CalendarDay {
+  date: string;
+  runs: { id: number; workflow_id: string; trigger: RunTrigger; status: WorkflowRunStatus; started_at: string; finished_at: string | null }[];
+  chat_replies: { count: number; failed: number };
+  reminders_fired: { at: string; plugin: string | null; key: string | null; level: string | null; text: string | null }[];
+  upcoming: UpcomingItem[];
+}
+
+/** The YYYY-MM-DD after `date`, by calendar arithmetic (so clock changes can't skip or repeat a day). */
+export function dayAfter(date: string): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * What Jeeves did (past days) and will do (future days) for each local date in [from, to].
+ * Today shows both, split at `now`.
+ */
+export function calendar(deps: TimelineDeps, from: string, to: string, now = new Date()): { timezone: string; today: string; days: CalendarDay[] } {
+  const { db, config } = deps;
+  const tz = config.current.timezone;
+  const today = localTime(now, tz).date;
+  const days = new Map<string, CalendarDay>();
+  for (let d = from; d <= to; d = dayAfter(d)) {
+    days.set(d, { date: d, runs: [], chat_replies: { count: 0, failed: 0 }, reminders_fired: [], upcoming: [] });
+  }
+  const startInstant = fromLocal(`${from}T00:00`, tz);
+  const endInstant = new Date(fromLocal(`${dayAfter(to)}T00:00`, tz).getTime() - 1);
+
+  if (from <= today) {
+    for (const r of db.calendarRuns(from, to < today ? to : today)) {
+      const day = days.get(r.local_date);
+      if (!day) continue;
+      if (r.event_type === CHAT_EVENT) {
+        day.chat_replies.count++;
+        if (r.status === "failed") day.chat_replies.failed++;
+      } else {
+        day.runs.push({ id: r.id, workflow_id: r.workflow_id, trigger: r.trigger, status: r.status, started_at: r.started_at, finished_at: r.finished_at });
+      }
+    }
+    const fired = db.activityRows({ from: startInstant.toISOString(), to: endInstant.toISOString(), kinds: ["reminder_fired"], limit: 2000 });
+    for (const a of [...fired].reverse()) {
+      const day = days.get(localTime(new Date(a.at), tz).date);
+      if (!day) continue;
+      const detail = (a.detail ?? {}) as { key?: string | null; level?: string | null; message_id?: number };
+      day.reminders_fired.push({
+        at: a.at,
+        plugin: a.subject,
+        key: detail.key ?? null,
+        level: detail.level ?? null,
+        text: detail.message_id ? (db.getMessage(detail.message_id)?.text ?? null) : null,
+      });
+    }
+  }
+
+  if (to >= today) {
+    for (const item of upcomingBetween(deps, startInstant, endInstant, now)) {
+      // Overdue jobs that haven't run yet belong on today, not on their run_at date.
+      const date = new Date(item.at) < now ? today : localTime(new Date(item.at), tz).date;
+      days.get(date)?.upcoming.push(item);
+    }
+  }
+  return { timezone: tz, today, days: [...days.values()] };
 }
 
 // ---------------------------------------------------------------------------

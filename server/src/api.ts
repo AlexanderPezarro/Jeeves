@@ -6,7 +6,7 @@ import type { Db } from "./db.js";
 import type { Engine } from "./engine.js";
 import type { EventInfo } from "./manifest.js";
 import type { PluginHost } from "./plugins.js";
-import { activityFeed, health, runDetailById, upcoming } from "./timeline.js";
+import { activityFeed, calendar, health, runDetailById, upcoming } from "./timeline.js";
 
 export interface ApiDeps {
   db: Db;
@@ -24,6 +24,15 @@ export function sendWriteError(reply: FastifyReply, e: unknown) {
   }
   throw e;
 }
+
+/** YYYY-MM-DD that is a real calendar date (rejects 2026-02-30). */
+const isoDate = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine((s) => {
+    const t = Date.parse(`${s}T00:00:00Z`);
+    return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === s;
+  }, "not a valid date");
 
 const hashField = z.string().nullable().optional();
 
@@ -148,6 +157,15 @@ export function registerObservabilityRoutes(
   app.get("/timeline/upcoming", async (req) => {
     const hours = Math.min(Math.max(Number((req.query as { hours?: string }).hours ?? 48) || 48, 1), 24 * 14);
     return upcoming(deps, hours, now());
+  });
+
+  app.get("/calendar", async (req, reply) => {
+    const q = z.object({ from: isoDate, to: isoDate }).safeParse(req.query);
+    if (!q.success) return reply.code(400).send({ error: "validation", message: "invalid request", issues: formatIssues(q.error) });
+    if (q.data.from > q.data.to) return reply.code(400).send({ error: "validation", message: "from must be on or before to" });
+    const span = (Date.parse(`${q.data.to}T00:00:00Z`) - Date.parse(`${q.data.from}T00:00:00Z`)) / 86_400_000 + 1;
+    if (span > 62) return reply.code(400).send({ error: "validation", message: "range is limited to 62 days" });
+    return calendar(deps, q.data.from, q.data.to, now());
   });
 
   app.get("/activity", async (req) => {
