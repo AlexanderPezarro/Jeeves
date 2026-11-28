@@ -11,6 +11,13 @@ about_me: |
   I work from home on weekdays and usually have a free hour after 18:00.
   I'd rather do quick wins first.
 
+# Optional: tune the chat assistant (the PA you write to in the app). Defaults to the settings above.
+# assistant:
+#   model: claude-opus-5-5
+#   effort: medium
+#   instructions: |
+#     Keep replies to one sentence.
+
 # How long the activity feed (evaluations, runs, events) is kept.
 activity_retention_days: 90
 

@@ -33,14 +33,6 @@ export const MANUAL_PLAN: WorkflowInput = {
   steps: [{ id: "plan", claude: { prompt: "Plan now." } }],
 };
 
-/** The default chat workflow: a chat message becomes message.received, answered by Claude with the conversation. */
-export const CHAT_REPLY: WorkflowInput = {
-  id: "chat-reply",
-  cooldown: 0,
-  triggers: [{ event: "message.received" }],
-  steps: [{ id: "reply", claude: { prompt: 'I wrote: "{{event.text}}". Reply once.', history: true, workflows: true } }],
-};
-
 const READ_ONLY = new Set(["list_due_tasks", "get_chore", "get_task"]);
 
 /** A to-do plugin stand-in with two tasks; laundry has a timed follow-up. */
@@ -153,7 +145,7 @@ export function setup(opts: SetupOptions = {}) {
   const clock = opts.clock ?? { now: new Date("2026-11-14T12:00:00Z") };
   const now = () => clock.now;
   const db = opts.db ?? new Db();
-  const workflows = opts.workflows ?? [ARRIVE_HOME, MANUAL_PLAN, CHAT_REPLY];
+  const workflows = opts.workflows ?? [ARRIVE_HOME, MANUAL_PLAN];
   let config: ConfigSource;
   let store: ConfigStore | undefined;
   if (opts.store) {

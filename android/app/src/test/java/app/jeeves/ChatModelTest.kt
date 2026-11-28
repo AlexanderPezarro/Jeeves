@@ -91,4 +91,70 @@ class ChatModelTest {
         assertEquals(7L, Prefs.readUpToOrFallback(7, 42))
         assertEquals(0L, Prefs.readUpToOrFallback(0, 42))
     }
+
+    // --- delivery ticks and pickup-aware polling ---
+
+    private val now = java.time.Instant.parse("2026-11-28T12:00:00Z")
+
+    private fun mine(id: Long, at: String = "2026-11-28T11:59:00Z", pickedUp: String? = null) =
+        ChatMessage(id = id, direction = "in", text = "m$id", created_at = at, picked_up_at = pickedUp)
+
+    @Test fun tickForEveryState() {
+        val pending = PendingSend(-1, "hi", "2026-11-28T12:00:00Z")
+        assertEquals(Tick.Posting, tickFor(pending.asMessage(null), pending))
+        assertEquals(Tick.Failed, tickFor(pending.asMessage(null), pending.copy(failed = true)))
+        assertEquals(Tick.Stored, tickFor(mine(5), null))
+        assertEquals(Tick.PickedUp, tickFor(mine(5, pickedUp = "2026-11-28T11:59:05Z"), null))
+    }
+
+    @Test fun noTickForJeevesMessages() {
+        assertEquals(null, tickFor(msg(3, "2026-11-28T11:59:00Z"), null))
+        // Even an outgoing message with a stray pending entry gets none.
+        assertEquals(null, tickFor(msg(3, "2026-11-28T11:59:00Z"), PendingSend(-1, "x", "2026-11-28T12:00:00Z")))
+    }
+
+    @Test fun pendingSendBecomesAnOwnMessage() {
+        val m = PendingSend(-2, "hello", "2026-11-28T12:00:00Z").asMessage(7)
+        assertEquals(-2L, m.id)
+        assertEquals("in", m.direction)
+        assertEquals(7L, m.conversation_id)
+        assertEquals("hello", m.text)
+    }
+
+    @Test fun pollAfterWithNoOwnMessagesIsTheLastId() {
+        assertEquals(0L, pollAfter(emptyList(), now))
+        assertEquals(4L, pollAfter(listOf(msg(2, "2026-11-28T11:00:00Z"), msg(4, "2026-11-28T11:30:00Z")), now))
+    }
+
+    @Test fun pollAfterWhenAllPickedUpIsTheLastId() {
+        val ms = listOf(mine(1, pickedUp = "2026-11-28T11:59:10Z"), msg(2, "2026-11-28T11:59:30Z"))
+        assertEquals(2L, pollAfter(ms, now))
+        assertEquals(5_000L, pollIntervalMs(ms, now))
+    }
+
+    @Test fun pollAfterGoesBackToTheEarliestUnpickedMessage() {
+        val ms = listOf(msg(1, "2026-11-28T11:58:00Z"), mine(2, pickedUp = "2026-11-28T11:58:30Z"), mine(3, "2026-11-28T11:59:00Z"), msg(4, "2026-11-28T11:59:20Z"), mine(5, "2026-11-28T11:59:40Z"))
+        assertEquals(2L, pollAfter(ms, now))
+        assertEquals(2_000L, pollIntervalMs(ms, now))
+    }
+
+    @Test fun aStaleUnpickedMessageIsIgnored() {
+        val ms = listOf(mine(1, "2026-11-28T11:40:00Z"), msg(2, "2026-11-28T11:59:00Z"))
+        assertEquals(2L, pollAfter(ms, now))
+        assertEquals(5_000L, pollIntervalMs(ms, now))
+    }
+
+    @Test fun pendingEntriesNeverDriveThePoll() {
+        val ms = listOf(msg(3, "2026-11-28T11:59:00Z"), PendingSend(-1, "x", "2026-11-28T11:59:50Z").asMessage(null))
+        assertEquals(3L, pollAfter(ms, now))
+        assertEquals(5_000L, pollIntervalMs(ms, now))
+    }
+
+    @Test fun mergeByIdReplacesAndOrders() {
+        val old = listOf(mine(1), mine(3), msg(4, "2026-11-28T11:59:30Z"))
+        val fresh = listOf(mine(3, pickedUp = "2026-11-28T11:59:05Z"), msg(5, "2026-11-28T11:59:40Z"), mine(2))
+        val merged = mergeById(old, fresh)
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L), merged.map { it.id })
+        assertEquals("2026-11-28T11:59:05Z", merged.first { it.id == 3L }.picked_up_at)
+    }
 }

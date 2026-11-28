@@ -84,6 +84,8 @@ data class ChatMessage(
     val due_at: String? = null,
     /** The conversation this message belongs to. Null on old servers. */
     val conversation_id: Long? = null,
+    /** When Jeeves's assistant started on this message (your own messages only). Null until then, and on old servers. */
+    val picked_up_at: String? = null,
 )
 
 /** One chat conversation, as listed by /conversations. */

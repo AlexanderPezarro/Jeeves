@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore, ConfigWriteError, sha256 } from "./configstore.js";
-import { migrateRules, seedChatWorkflow } from "./migrate.js";
+import { migrateRules, retireChatWorkflow } from "./migrate.js";
 import { pair, setup, tmpConfigDir } from "./testkit.js";
 import { Agent } from "./agent.js";
 import { Db } from "./db.js";
@@ -50,7 +50,6 @@ describe("ConfigStore", () => {
     expect(store.errors).toEqual([]);
     expect(store.current.workflows.map((w) => w.id)).toEqual([
       "arrive-home",
-      "chat-reply",
       "dinner-tonight",
       "laundry",
       "manual-plan",
@@ -185,7 +184,7 @@ describe("ConfigStore", () => {
     const s = setup({ store: true });
     const headers = await pair(s.app);
     const list = await s.app.inject({ method: "GET", url: "/workflows", headers });
-    expect(list.json().workflows.map((w: { id: string }) => w.id)).toEqual(["arrive-home", "chat-reply", "manual-plan"]);
+    expect(list.json().workflows.map((w: { id: string }) => w.id)).toEqual(["arrive-home", "manual-plan"]);
 
     const one = (await s.app.inject({ method: "GET", url: "/workflows/manual-plan", headers })).json();
     expect(one.parsed.id).toBe("manual-plan");
@@ -206,7 +205,7 @@ describe("ConfigStore", () => {
 
     const del = await s.app.inject({ method: "DELETE", url: `/workflows/manual-plan?hash=${toggled.json().hash}`, headers });
     expect(del.statusCode).toBe(200);
-    expect(s.store!.current.workflows.map((w) => w.id)).toEqual(["arrive-home", "chat-reply"]);
+    expect(s.store!.current.workflows.map((w) => w.id)).toEqual(["arrive-home"]);
     expect((await s.app.inject({ method: "GET", url: "/config/errors", headers })).json()).toEqual({ errors: [] });
     s.store!.close();
   });
@@ -316,25 +315,54 @@ describe("rules migration", () => {
   });
 });
 
-describe("seedChatWorkflow", () => {
-  it("writes chat-reply.yaml once, unless a workflow already listens for message.received", () => {
-    const dir = tmpConfigDir();
-    const db = new Db();
-    expect(seedChatWorkflow(dir, [], db)).toBe(true);
-    const yaml = readFileSync(join(dir, "workflows", "chat-reply.yaml"), "utf8");
-    expect(yaml).toContain("event: message.received");
-    // It must be a valid workflow as written.
-    const store = new ConfigStore(dir);
-    expect(store.errors).toEqual([]);
-    expect(store.current.workflows.map((w) => w.id)).toContain("chat-reply");
-    store.close();
-    // Deleted by the user later: not brought back.
-    rmSync(join(dir, "workflows", "chat-reply.yaml"));
-    expect(seedChatWorkflow(dir, [], db)).toBe(false);
-    expect(existsSync(join(dir, "workflows", "chat-reply.yaml"))).toBe(false);
+describe("retireChatWorkflow", () => {
+  const OLD = "id: chat-reply\ncooldown: 0\ntriggers:\n  - event: wifi.connected\nsteps:\n  - id: reply\n    claude: { prompt: hi }\n";
 
-    const other = tmpConfigDir();
-    expect(seedChatWorkflow(other, [{ triggers: [{ event: "message.received" }] }], new Db())).toBe(false);
-    expect(existsSync(join(other, "workflows", "chat-reply.yaml"))).toBe(false);
+  it("moves chat-reply.yaml aside once, and the store no longer lists it", () => {
+    const dir = tmpConfigDir();
+    writeFileSync(join(dir, "workflows", "chat-reply.yaml"), OLD);
+    const db = new Db();
+    const now = new Date("2026-11-29T10:00:00Z");
+    expect(retireChatWorkflow(dir, db, now)).toBe("chat-reply.yaml.bak-2026-11-29");
+    expect(existsSync(join(dir, "workflows", "chat-reply.yaml"))).toBe(false);
+    expect(readFileSync(join(dir, "workflows", "chat-reply.yaml.bak-2026-11-29"), "utf8")).toBe(OLD);
+    const store = new ConfigStore(dir);
+    expect(store.current.workflows.map((w) => w.id)).not.toContain("chat-reply");
+    store.close();
+    // A second call does nothing, even if the file comes back.
+    writeFileSync(join(dir, "workflows", "chat-reply.yaml"), OLD);
+    expect(retireChatWorkflow(dir, db, now)).toBeNull();
+    expect(existsSync(join(dir, "workflows", "chat-reply.yaml"))).toBe(true);
+  });
+
+  it("does not overwrite an existing backup", () => {
+    const dir = tmpConfigDir();
+    writeFileSync(join(dir, "workflows", "chat-reply.yaml"), OLD);
+    writeFileSync(join(dir, "workflows", "chat-reply.yaml.bak-2026-11-29"), "older");
+    expect(retireChatWorkflow(dir, new Db(), new Date("2026-11-29T10:00:00Z"))).toBe("chat-reply.yaml.bak-2026-11-29-2");
+    expect(readFileSync(join(dir, "workflows", "chat-reply.yaml.bak-2026-11-29"), "utf8")).toBe("older");
+  });
+
+  it("sets the marker and returns null when there is no file", () => {
+    const db = new Db();
+    expect(retireChatWorkflow(tmpConfigDir(), db)).toBeNull();
+    expect(db.getMeta("chat_workflow_retired")).toBeTruthy();
+  });
+
+  it("gives a workflow on message.received a config error that mentions the assistant", async () => {
+    const dir = tmpConfigDir();
+    writeFileSync(join(dir, "workflows", "old.yaml"), OLD.replace("id: chat-reply", "id: old").replace("wifi.connected", "message.received"));
+    const store = new ConfigStore(dir);
+    expect(store.errors[0].error).toMatch(/built-in assistant/);
+    expect(store.current.workflows.map((w) => w.id)).not.toContain("old");
+    store.close();
+
+    const s = setup({ store: true });
+    const headers = await pair(s.app);
+    const yaml = "id: chatty\ntriggers:\n  - event: message.received\nsteps:\n  - id: s\n    stop: null\n";
+    const put = await s.app.inject({ method: "PUT", url: "/workflows/chatty", headers, payload: { yaml, hash: null } });
+    expect(put.statusCode).toBe(400);
+    expect(JSON.stringify(put.json())).toMatch(/built-in assistant/);
+    s.store!.close();
   });
 });

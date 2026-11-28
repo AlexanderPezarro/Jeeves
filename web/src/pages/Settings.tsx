@@ -122,6 +122,29 @@ export function SettingsPage() {
         )}
       </section>
 
+      {globals.data && (
+        <section className="card">
+          <h2>Chat assistant</h2>
+          <p className="small muted">
+            Set in <code>jeeves.yaml</code> under <code>assistant:</code>
+          </p>
+          <dl className="stack-sm">
+            <div>
+              <dt className="small muted">Model</dt>
+              <dd>{globals.data.parsed.assistant?.model ?? `default: ${globals.data.parsed.model}`}</dd>
+            </div>
+            <div>
+              <dt className="small muted">Effort</dt>
+              <dd>{globals.data.parsed.assistant?.effort ?? `default: ${globals.data.parsed.effort}`}</dd>
+            </div>
+            <div>
+              <dt className="small muted">Instructions</dt>
+              <dd className="pre-wrap">{globals.data.parsed.assistant?.instructions?.trim() || "none"}</dd>
+            </div>
+          </dl>
+        </section>
+      )}
+
       <section className="card">
         <div className="row between">
           <h2>Config errors</h2>

@@ -296,6 +296,8 @@ export interface Globals {
   max_runs_per_day: number;
   about_me: string;
   activity_retention_days: number;
+  /** The chat assistant's optional overrides; set in jeeves.yaml, shown read-only. */
+  assistant?: { model?: string; effort?: string; instructions?: string };
   [k: string]: unknown;
 }
 

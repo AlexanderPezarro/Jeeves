@@ -5,7 +5,7 @@ import type { CliRunInput, CliRunner } from "./cli.js";
 import { staticConfig } from "./config.js";
 import { Db } from "./db.js";
 import { Engine } from "./engine.js";
-import { ARRIVE_HOME, CHAT_REPLY, FakeTodo, MANUAL_PLAN, pair, RecordingNotifier, reply, setup, toolUse } from "./testkit.js";
+import { ARRIVE_HOME, FakeTodo, MANUAL_PLAN, pair, RecordingNotifier, reply, setup, toolUse } from "./testkit.js";
 
 describe("arrive home, end to end", () => {
   it("plans the evening and pushes an easiest-first list", async () => {
@@ -139,7 +139,7 @@ describe("Claude Code CLI backend", () => {
     const clock = { now: new Date("2026-11-14T18:20:00Z") };
     const now = () => clock.now;
     const db = new Db();
-    const config = staticConfig({ timezone: "Europe/London" }, [ARRIVE_HOME, { ...MANUAL_PLAN, notify_on_failure: false }, CHAT_REPLY]);
+    const config = staticConfig({ timezone: "Europe/London" }, [ARRIVE_HOME, { ...MANUAL_PLAN, notify_on_failure: false }]);
     const plugins = new FakeTodo(clock);
     const notifier = new RecordingNotifier();
     const inputs: CliRunInput[] = [];
@@ -286,7 +286,7 @@ describe("the LLM step and chat", () => {
     expect(s.db.recentRuns()[0]).toMatchObject({ model: "claude-fable-5-2" });
   });
 
-  it("turns a chat message into message.received, answered by the chat workflow", async () => {
+  it("answers a chat message with the built-in assistant, not a workflow", async () => {
     const s = setup({
       script: [
         reply("tool_use", [toolUse("t1", "send_message", { text: "On it.", items: [] })]),
@@ -301,21 +301,14 @@ describe("the LLM step and chat", () => {
     await s.engine.idle();
     await s.app.inject({ method: "POST", url: "/messages", headers, payload: { text: "dishes done", conversation_id: convId } });
     await s.engine.idle();
-    const ev = s.db.lastEvent("message.received", "9999");
-    expect(ev?.payload).toMatchObject({ text: "dishes done", conversation_id: convId });
-    expect(s.db.workflowRuns()[0]).toMatchObject({ workflow_id: "chat-reply", status: "ok" });
+    expect(s.db.lastEvent("message.received", "9999")).toBeUndefined();
+    expect(s.db.workflowRuns()).toHaveLength(0);
+    expect(s.db.recentRuns()[0]).toMatchObject({ kind: "chat", status: "ok" });
     const input = JSON.stringify(s.claude.requests[2].messages[0].content);
-    expect(input).toContain('I wrote: \\"dishes done\\"');
+    expect(input).toContain('The user wrote: \\"dishes done\\"');
     expect(input).toContain("User: hello\\nJeeves: On it.");
     expect(input).not.toContain("User: dishes done");
     expect(s.notifier.sent.map((m) => m.text)).toEqual(["On it.", "Nice."]);
   });
 
-  it("says so when no workflow answers a chat message", async () => {
-    const s = setup({ workflows: [ARRIVE_HOME] });
-    s.engine.handleUserMessage("hello?");
-    await s.engine.idle();
-    expect(s.claude.requests).toHaveLength(0);
-    expect(s.notifier.sent[0].text).toMatch(/Nothing answered that message .*message\.received/);
-  });
 });

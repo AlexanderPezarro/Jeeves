@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { CHAT_REMINDER_PLUGIN } from "./agent.js";
-import { pair, reply, setup, toolUse, ARRIVE_HOME, CHAT_REPLY, MANUAL_PLAN } from "./testkit.js";
+import { pair, reply, setup, toolUse, ARRIVE_HOME, MANUAL_PLAN } from "./testkit.js";
 import { fromLocal } from "./time.js";
 import { upcoming } from "./timeline.js";
 
@@ -119,34 +119,32 @@ steps:
   it("lists wifi events, refuses invalid YAML with reasons, saves a valid workflow that then loads", async () => {
     const s = setup({
       store: true,
-      workflows: [ARRIVE_HOME, MANUAL_PLAN, CHAT_REPLY],
+      workflows: [ARRIVE_HOME, MANUAL_PLAN],
       script: [
         reply("tool_use", [toolUse("t1", "list_workflows", {})]),
         reply("tool_use", [toolUse("t2", "save_workflow", { id: "work-go-home", yaml: "id: work-go-home\ntriggers: []\nsteps: [{ id: x, wat: 1 }]\n", replace: false })]),
         reply("tool_use", [toolUse("t3", "save_workflow", { id: "work-go-home", yaml: WORK_YAML, replace: false })]),
         reply("tool_use", [toolUse("t4", "save_workflow", { id: "work-go-home", yaml: WORK_YAML, replace: false })]),
-        reply("tool_use", [toolUse("t5", "save_workflow", { id: "chat-reply", yaml: "id: chat-reply\n", replace: true })]),
         reply("tool_use", [toolUse("t6", "get_workflow", { id: "work-go-home" })]),
         reply("end_turn", [{ type: "text", text: "Done" }]),
       ],
     });
     await chat(s, "new workflow: when I join the work wifi, remind me to go home 8 hours later");
-    const [list, invalid, saved, exists, self, got] = toolResults(s);
+    const [list, invalid, saved, exists, got] = toolResults(s);
 
     const listed = JSON.parse(list.content);
     expect(listed.event_types.map((e: { type: string }) => e.type)).toContain("wifi.connected");
-    expect(listed.workflows.map((w: { id: string }) => w.id)).toContain("chat-reply");
+    expect(listed.event_types.map((e: { type: string }) => e.type)).not.toContain("message.received");
+    expect(listed.workflows.map((w: { id: string }) => w.id)).not.toContain("chat-reply");
 
     expect(invalid.is_error).toBe(true);
     expect(invalid.content).toMatch(/^Not saved:/);
     expect(saved).toMatchObject({ content: "Saved workflow work-go-home; it is live now." });
     expect(exists.is_error).toBe(true);
     expect(exists.content).toMatch(/already exists/);
-    expect(self.is_error).toBe(true);
     expect(got.content).toBe(WORK_YAML);
 
     expect(existsSync(join(s.store!.dir, "workflows", "work-go-home.yaml"))).toBe(true);
-    expect(readFileSync(join(s.store!.dir, "workflows", "chat-reply.yaml"), "utf8")).not.toBe("id: chat-reply\n");
     expect(s.config.current.workflows.find((w) => w.id === "work-go-home")?.triggers).toEqual([{ event: "wifi.connected", when: { ssid: "Office WiFi" } }]);
   });
 });

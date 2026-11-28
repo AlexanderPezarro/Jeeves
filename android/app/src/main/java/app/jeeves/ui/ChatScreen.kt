@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,6 +16,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -46,9 +48,17 @@ import app.jeeves.displayTitle
 import app.jeeves.chatRows
 import app.jeeves.liveMessageItems
 import app.jeeves.ItemAction
+import app.jeeves.PendingSend
 import app.jeeves.PlanItem
 import app.jeeves.Prefs
+import app.jeeves.Tick
 import app.jeeves.Work
+import app.jeeves.asMessage
+import app.jeeves.mergeById
+import app.jeeves.pollAfter
+import app.jeeves.pollIntervalMs
+import app.jeeves.tickFor
+import java.time.Instant
 import java.time.LocalDate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -80,8 +90,12 @@ fun ChatScreen(
     // each bubble, because the list forgets bubbles that scroll out of view.
     var used by remember(conversationId) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var firstLoad by remember(conversationId) { mutableStateOf(true) }
+    // Messages being sent (or that failed): shown at once with a negative local id, until the server has them.
+    var pending by remember(conversationId) { mutableStateOf<List<PendingSend>>(emptyList()) }
+    var localSeq by remember { mutableStateOf(0L) }
 
-    val rows = chatRows(messages, readUpTo)
+    val shown = messages + pending.map { it.asMessage(conversationId) }
+    val rows = chatRows(shown, readUpTo)
     val live = liveMessageItems(messages, LocalDate.now())
     // The newest message from today that still has buttons to press: pinned above the thread.
     val needsYou = messages.lastOrNull { m ->
@@ -96,18 +110,22 @@ fun ChatScreen(
         }
     }
 
-    suspend fun load() {
+    /** Fetches what changed since [afterOverride] (default: the newest message, or just before one still waiting to be picked up). */
+    suspend fun load(afterOverride: Long? = null) {
         // A conversation that doesn't exist yet has nothing to load.
         val convId = conversationId ?: return
         try {
-            val after = messages.lastOrNull()?.id ?: 0L
+            val after = afterOverride ?: pollAfter(messages, Instant.now())
             val fresh = api.messages(after, convId)
-            if (fresh.isNotEmpty()) {
-                messages = messages + fresh
+            val newest = messages.maxOfOrNull { it.id } ?: 0L
+            // Refetched rows (a message that has since been picked up) replace what we hold.
+            if (fresh.isNotEmpty()) messages = mergeById(messages, fresh)
+            val added = fresh.filter { it.id > newest }
+            if (added.isNotEmpty()) {
                 // Anything seen here should not pop up again as a notification, and counts as read.
-                prefs.lastMessageId = maxOf(prefs.lastMessageId, fresh.last().id)
-                prefs.markRead(convId, fresh.last().id)
-                val laidOut = chatRows(messages, readUpTo)
+                prefs.lastMessageId = maxOf(prefs.lastMessageId, added.last().id)
+                prefs.markRead(convId, added.last().id)
+                val laidOut = chatRows(messages + pending.map { it.asMessage(conversationId) }, readUpTo)
                 // On opening, land on the first unread message; after that, follow new ones.
                 val divider = laidOut.indexOf(ChatRow.New)
                 if (firstLoad && divider >= 0) listState.scrollToItem(divider)
@@ -121,12 +139,39 @@ fun ChatScreen(
         }
     }
 
-    // Refresh every few seconds while the chat is open, so replies appear quickly.
+    // Refresh every few seconds while the chat is open, so replies appear quickly; every 2 s while
+    // one of your messages is waiting to be picked up, so the blue ticks show promptly.
     LaunchedEffect(conversationId) {
         while (true) {
             load()
             loadMeta()
-            delay(5_000)
+            delay(pollIntervalMs(messages, Instant.now()))
+        }
+    }
+
+    fun send(p: PendingSend) {
+        pending = pending.map { if (it.localId == p.localId) it.copy(failed = false) else it }
+        // Only a first message needs the guard: two quick sends there would start two conversations.
+        if (conversationId == null) sending = true
+        scope.launch {
+            try {
+                val before = pollAfter(messages, Instant.now())
+                val sent = api.sendMessage(p.text, conversationId)
+                Work.pollSoon(context)
+                val created = sent.conversation_id
+                if (conversationId == null && created != null) {
+                    onConversationCreated(created)
+                } else {
+                    messages = mergeById(messages, listOf(sent))
+                    pending = pending.filterNot { it.localId == p.localId }
+                    load(before)
+                }
+            } catch (e: Exception) {
+                pending = pending.map { if (it.localId == p.localId) it.copy(failed = true) else it }
+                error = e.message
+            } finally {
+                sending = false
+            }
         }
     }
 
@@ -178,7 +223,7 @@ fun ChatScreen(
                 },
             )
         }
-        if (conversationId == null && messages.isEmpty()) {
+        if (conversationId == null && shown.isEmpty()) {
             Text(
                 "Say something to start a new conversation.",
                 style = MaterialTheme.typography.bodyMedium,
@@ -219,8 +264,11 @@ fun ChatScreen(
                     ChatRow.New -> NewDivider()
                     is ChatRow.Message -> {
                         val m = row.message
+                        val unsent = if (m.id < 0) pending.firstOrNull { it.localId == m.id } else null
                         MessageBubble(
                             m,
+                            tick = tickFor(m, unsent),
+                            onRetry = unsent?.takeIf { it.failed }?.let { p -> { send(p) } },
                             isLive = { i -> (m.id to i) in live },
                             usedAction = { i -> used["${m.id}-$i"] },
                             onAction = { i, item, action ->
@@ -253,20 +301,11 @@ fun ChatScreen(
                 onClick = {
                     val text = draft.trim()
                     draft = ""
-                    sending = true
-                    scope.launch {
-                        try {
-                            val sent = api.sendMessage(text, conversationId)
-                            Work.pollSoon(context)
-                            val created = sent.conversation_id
-                            if (conversationId == null && created != null) onConversationCreated(created) else load()
-                        } catch (e: Exception) {
-                            draft = text
-                            error = e.message
-                        } finally {
-                            sending = false
-                        }
-                    }
+                    localSeq -= 1
+                    val p = PendingSend(localSeq, text, Instant.now().toString())
+                    pending = pending + p
+                    scope.launch { listState.animateScrollToItem(chatRows(messages + pending.map { it.asMessage(conversationId) }, readUpTo).size - 1) }
+                    send(p)
                 },
             ) {
                 Icon(Icons.Filled.Send, contentDescription = "Send")
@@ -291,6 +330,8 @@ private fun NewDivider() {
 @Composable
 private fun MessageBubble(
     m: ChatMessage,
+    tick: Tick?,
+    onRetry: (() -> Unit)?,
     isLive: (Int) -> Boolean,
     usedAction: (Int) -> String?,
     onAction: (Int, PlanItem, ItemAction) -> Unit,
@@ -342,12 +383,22 @@ private fun MessageBubble(
                         }
                     }
                 }
-                Text(
-                    clockTime(m.created_at) + if (folded && !expanded) " · tap for steps" else "",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = content.copy(alpha = 0.7f),
-                    modifier = Modifier.align(Alignment.End).padding(top = 4.dp),
-                )
+                Row(Modifier.align(Alignment.End).padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        clockTime(m.created_at) + if (folded && !expanded) " · tap for steps" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = content.copy(alpha = 0.7f),
+                    )
+                    when (tick) {
+                        Tick.Posting -> Text(" ✓", style = MaterialTheme.typography.labelSmall, color = content.copy(alpha = 0.7f))
+                        Tick.Stored -> Text(" ✓✓", style = MaterialTheme.typography.labelSmall, color = content.copy(alpha = 0.7f))
+                        Tick.PickedUp -> Text(" ✓✓", style = MaterialTheme.typography.labelSmall, color = scheme.primary)
+                        Tick.Failed -> IconButton(onClick = { onRetry?.invoke() }, modifier = Modifier.size(20.dp)) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "Retry", tint = scheme.error, modifier = Modifier.size(16.dp))
+                        }
+                        null -> {}
+                    }
+                }
             }
         }
     }

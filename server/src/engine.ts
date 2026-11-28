@@ -7,10 +7,9 @@ import { PhoneCommands } from "./phone.js";
 import { NAG_JOB, RESUME_JOB, WorkflowRunner, type RunOutcome } from "./runner.js";
 import { evalCondition } from "./conditions.js";
 import { eventContext, evaluateWorkflows, scheduleEventType, type Decision } from "./triggers.js";
-import { localTime } from "./time.js";
-
-/** The event a chat message from the phone becomes. */
-export const CHAT_EVENT = "message.received";
+import { fromLocal, localTime } from "./time.js";
+import { Assistant, type WorkflowControl } from "./assistant.js";
+import { ConfigWriteError } from "./configstore.js";
 
 export interface DecisionView {
   workflow_id: string;
@@ -38,6 +37,8 @@ export class Engine {
   readonly phone = new PhoneCommands();
   /** Background work, tracked so tests and shutdown can wait for it. */
   readonly pending = new Set<Promise<unknown>>();
+  /** The chat's built-in personal assistant. */
+  private readonly assistant: Assistant;
 
   constructor(
     private readonly db: Db,
@@ -48,7 +49,101 @@ export class Engine {
   ) {
     this.now = now ?? (() => new Date());
     this.runner = new WorkflowRunner({ db, config, plugins, agent, notifier: agent.notifier, phone: this.phone, now: this.now });
+    this.assistant = new Assistant(agent, this.control());
     (config as Partial<Reloadable>).on?.("reload", this.onReload);
+  }
+
+  /** What the chat assistant's workflow tools reach: this engine, its runner and the database. */
+  private control(): WorkflowControl {
+    const { db } = this;
+    return {
+      runNow: (id, opts) => this.runNow(id, opts),
+      workflowHistory: (q) => this.workflowHistory(q),
+      listWaiting: () => this.listWaiting(),
+      cancelWaiting: (t) => {
+        const done = t.workflow_run_id !== undefined ? this.runner.cancel(t.workflow_run_id, "cancelled from chat") : t.job_id !== undefined ? this.cancelJob(t.job_id) : false;
+        return done ? { ok: true, text: "Cancelled." } : { ok: false, text: "Nothing waiting with that id; call list_waiting for the ids." };
+      },
+      setWorkflowEnabled: (id, enabled) => {
+        const store = this.agent.workflowStore;
+        if (!store) return { ok: false, text: "workflow editing isn't available" };
+        try {
+          store.setWorkflowEnabled(id, enabled);
+        } catch (e) {
+          if (e instanceof ConfigWriteError) return { ok: false, text: `Not changed: ${e.message}` };
+          return { ok: false, text: `Not changed: ${(e as Error).message}` };
+        }
+        return { ok: true, text: `Workflow ${id} is now ${enabled ? "enabled" : "disabled"}.` };
+      },
+      markPickedUp: (id) => db.markPickedUp(id, this.now()),
+      conversationSource: (id) => db.getConversation(id)?.source_workflow_id ?? null,
+      assistantConfig: () => this.config.current.assistant ?? {},
+    };
+  }
+
+  /** Why workflows did or didn't run: trigger evaluations, recent runs with their steps, load state and config errors. */
+  private workflowHistory(q: { id?: string; since?: string; limit: number }) {
+    const { db } = this;
+    const tz = this.config.current.timezone;
+    const now = this.now();
+    let from: string;
+    if (q.since && /^\d{4}-\d{2}-\d{2}$/.test(q.since)) from = fromLocal(`${q.since}T00:00`, tz).toISOString();
+    else if (q.since) {
+      const d = new Date(q.since);
+      if (Number.isNaN(d.getTime())) throw new Error(`since "${q.since}" is not an ISO time or a YYYY-MM-DD date`);
+      from = d.toISOString();
+    } else from = new Date(now.getTime() - 7 * 86_400_000).toISOString();
+    const at = (iso: string | null) => (iso ? { at: iso, local: (({ date, time }) => `${date} ${time}`)(localTime(new Date(iso), tz)) } : null);
+    const feed = { workflow_id: q.id, from, limit: q.limit };
+    const store = this.agent.workflowStore?.listWorkflows() ?? [];
+    return {
+      timezone: tz,
+      since: from,
+      evaluations: db.evaluations(feed).map((e) => ({
+        ...at(e.at),
+        workflow_id: e.workflow_id,
+        event_type: e.event_type,
+        trigger: e.trigger_kind,
+        fired: e.fired,
+        reason: e.reason,
+        simulated: e.simulated,
+      })),
+      runs: db.workflowRunsFeed(feed).map((r) => ({
+        id: r.id,
+        workflow_id: r.workflow_id,
+        trigger: r.trigger,
+        status: r.status,
+        dry_run: r.dry_run,
+        started: at(r.started_at),
+        finished: at(r.finished_at),
+        error: r.error,
+        steps: db.stepRuns(r.id).map((s) => ({ step_id: s.step_id, status: s.status, error: s.error })),
+      })),
+      workflows: store.filter((w) => !q.id || w.id === q.id).map((w) => ({ id: w.id, enabled: w.enabled, error: w.error })),
+      config_errors: db.activityRows({ kinds: ["config_error"], from, limit: q.limit }).map((a) => ({ ...at(a.at), subject: a.subject, detail: a.detail })),
+    };
+  }
+
+  /** Paused and nagging runs, and follow-ups still to be sent. */
+  private listWaiting() {
+    const { db } = this;
+    const tz = this.config.current.timezone;
+    const local = (iso: string) => (({ date, time }) => `${date} ${time}`)(localTime(new Date(iso), tz));
+    const wake = [...db.pendingJobs(RESUME_JOB), ...db.pendingJobs(NAG_JOB)];
+    return {
+      runs: db.waitingRuns().map((r) => {
+        const job = wake.find((j) => Number(j.payload.workflow_run_id) === r.id);
+        const step = db.waitingStep(r.id);
+        return {
+          workflow_run_id: r.id,
+          workflow_id: r.workflow_id,
+          waiting_step: step?.step_id ?? null,
+          since: step?.started_at ?? r.started_at,
+          next_wake: job ? { job_id: job.id, at: job.run_at, local: local(job.run_at), kind: job.kind } : null,
+        };
+      }),
+      followups: db.pendingJobs("followup").map((j) => ({ job_id: j.id, at: j.run_at, local: local(j.run_at), message: j.payload.message })),
+    };
   }
 
   private get workflows(): Workflow[] {
@@ -135,21 +230,17 @@ export class Engine {
   }
 
   /**
-   * A free-text message from the phone: stored, then posted as a `message.received` event so a
-   * workflow (by default chat-reply) answers it. If none fires, the user is told why.
+   * A free-text message from the phone: stored, then answered in the background by the built-in
+   * assistant. No event is emitted and no workflow triggers are evaluated.
    */
-  handleUserMessage(text: string, deviceId: number | null = null, conversationId?: number | null) {
+  handleUserMessage(text: string, _deviceId: number | null = null, conversationId?: number | null) {
     if (conversationId != null && !this.db.getConversation(conversationId)) {
       throw Object.assign(new Error(`no conversation ${conversationId}`), { notFound: true });
     }
     const conversation_id = conversationId ?? this.db.createConversation({ now: this.now() }).id;
     const msg = this.db.addMessage("in", text, null, null, this.now(), { conversation_id });
     this.agent.maybeTitle(conversation_id);
-    const { decisions } = this.handleEvent(CHAT_EVENT, { text, message_id: msg.id, conversation_id }, deviceId);
-    if (!decisions.some((d) => d.fired)) {
-      const why = decisions.length ? decisions.map((d) => `${d.workflow_id}: ${d.reason}`).join("; ") : "no workflow is triggered by message.received";
-      this.background(this.agent.sendMessage(`Nothing answered that message (${why}). Add or enable a workflow triggered by message.received, such as chat-reply.`, [], null, { conversation_id }));
-    }
+    this.background(this.assistant.reply(conversation_id, msg.id, text));
     return msg;
   }
 

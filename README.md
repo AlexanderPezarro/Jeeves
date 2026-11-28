@@ -20,7 +20,7 @@ Android app ──events──▶ server (workflows, scheduler, Claude) ──MC
 | [`plugins/calendar/`](plugins/calendar) | Calendar plugin: read-only Google Calendar (iCal feed) events and free evening slots, exposed as MCP tools. |
 | [`plugins/meals/`](plugins/meals) | Meals plugin: recipes, dinner plan, pantry and shopping list, with the packs/cost/leftover maths done in code. |
 | [`web/`](web) | Web UI (Vite, React): dashboard, workflow editor, activity, plugins, settings. Served at `/admin` (browser, behind Authelia) and at `/app` (the phone app's built-in workflow editor). |
-| [`android/`](android) | Native Android app (Kotlin, Jetpack Compose): Today list (with what's coming up and pinned workflows), conversations with Jeeves (a list of threads, each with its own history), workflows (with history and the activity log), plugin settings, Wi-Fi trigger, notifications. |
+| [`android/`](android) | Native Android app (Kotlin, Jetpack Compose): Today list (with what's coming up and pinned workflows), conversations with Jeeves, your PA (a list of threads, each with its own history; ticks show when Jeeves has picked up your message), workflows (with history and the activity log), plugin settings, Wi-Fi trigger, notifications. |
 
 ## How it works
 
@@ -38,7 +38,7 @@ Android app ──events──▶ server (workflows, scheduler, Claude) ──MC
    `list_reminders` / `cancel_reminder` (a one-off reminder at any future date and time, e.g. "remind
    me to book a haircut on Friday"; it shows under Coming up and can be snoozed). Only messages reach
    your phone.
-4. **Completion.** Tap the plugin's buttons (the to-do plugin's Start/Done/Skip) on a notification or in the Today list, or reply in the chat (a `message.received` event, see below)
+4. **Completion.** Tap the plugin's buttons (the to-do plugin's Start/Done/Skip) on a notification or in the Today list, or reply in the chat (Jeeves, your PA, see below)
    ("dishes done, laundry is in"). Timing is the workflow's job, not the plugin's: see
    [`config.example/workflows/laundry.yaml`](config.example/workflows/laundry.yaml) for "wait, then
    nag until I tap Start, wait again, then nag until I tap Done".
@@ -96,12 +96,29 @@ run pauses. Only one real run of a workflow can be paused at a time; another tri
 shows "already waiting" in the activity feed. Resolving the item a repeating message is about
 (Done or Skip on its notification) also ends the run.
 
-**Chat is a workflow too.** What you write in the app's chat arrives as a `message.received`
-event (`{{event.text}}`), answered by `workflows/chat-reply.yaml` (created on first start if no
-workflow listens for it; delete or edit it like any other). If nothing fires, Jeeves tells you so.
+**Chat is your PA.** What you write in the app's chat goes to Jeeves's built-in assistant, not to a
+workflow: no event is emitted and no triggers are evaluated. It has all the plugin tools, messages,
+follow-ups, reminders and the workflow tools, and it can run a workflow, explain why one did or
+didn't run, list and cancel paused runs and pending follow-ups, and enable or disable workflows.
+It acts, then tells you what it did; it doesn't ask for confirmation first. Chat runs don't count
+toward `max_runs_per_day`. Replying to a message a workflow sent continues that thread with the PA,
+which is told which workflow started it. An optional block in `jeeves.yaml` tunes it (Settings shows
+it read-only):
+
+```yaml
+assistant:
+  model: claude-opus-5-5      # default: the global model
+  effort: medium              # default: the global effort
+  instructions: |             # added to the system prompt after about_me
+    Keep replies to one sentence.
+```
+
+Upgrading: an old `workflows/chat-reply.yaml` is moved aside once, on the first start, to
+`chat-reply.yaml.bak-<date>`. Any other workflow triggered by `message.received` shows a config
+error (see `GET /config/errors`) and stops loading until you remove that trigger.
 
 **What Claude is told.** The system prompt only says who Jeeves is and how messages reach you.
-The task comes from the step's prompt, `about_me` is added as context, and each plugin can add
+The task comes from the step's prompt, `about_me` is added as context (the chat has its own fixed task prompt, plus `assistant.instructions` after `about_me`), and each plugin can add
 `instructions` in its manifest (the to-do plugin's say how to build a plan), included only when
 that plugin's tools are offered in the step.
 
