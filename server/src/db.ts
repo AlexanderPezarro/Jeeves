@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
 );
 CREATE INDEX IF NOT EXISTS workflow_runs_wf ON workflow_runs (workflow_id, started_at);
 CREATE INDEX IF NOT EXISTS workflow_runs_time ON workflow_runs (started_at);
+CREATE INDEX IF NOT EXISTS workflow_runs_date ON workflow_runs (local_date);
 CREATE TABLE IF NOT EXISTS run_listeners (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   workflow_run_id INTEGER NOT NULL,
@@ -315,6 +316,17 @@ export interface FeedQuery {
 export type WorkflowRunStatus = "running" | "waiting" | "ok" | "failed" | "stopped" | "capped" | "cancelled";
 export type StepRunStatus = "running" | "ok" | "failed" | "skipped" | "capped" | "waiting" | "cancelled";
 export type RunTrigger = "event" | "schedule" | "manual" | "simulate";
+
+export interface CalendarRunRow {
+  id: number;
+  workflow_id: string;
+  trigger: RunTrigger;
+  status: WorkflowRunStatus;
+  started_at: string;
+  finished_at: string | null;
+  local_date: string;
+  event_type: string | null;
+}
 
 export interface WorkflowRunRow {
   id: number;
@@ -816,6 +828,18 @@ export class Db {
     return (this.sql.prepare(`SELECT * FROM workflow_runs ${where} ORDER BY started_at DESC, id DESC LIMIT ?`).all(...args, q.limit) as Record<string, unknown>[]).map(
       toWorkflowRun,
     );
+  }
+
+  /** Lightweight run list for the calendar: real (non-dry, non-simulated) runs bucketed by their stored local date. */
+  calendarRuns(fromDate: string, toDate: string): CalendarRunRow[] {
+    return this.sql
+      .prepare(
+        `SELECT r.id, r.workflow_id, r.trigger, r.status, r.started_at, r.finished_at, r.local_date, e.type AS event_type
+         FROM workflow_runs r LEFT JOIN events e ON e.id = r.event_id
+         WHERE r.local_date >= ? AND r.local_date <= ? AND r.dry_run = 0 AND r.trigger != 'simulate'
+         ORDER BY r.started_at, r.id`,
+      )
+      .all(fromDate, toDate) as CalendarRunRow[];
   }
 
   /** Token totals for runs created at or after `since`. */

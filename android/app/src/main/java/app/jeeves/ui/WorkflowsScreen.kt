@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -101,6 +102,7 @@ fun WorkflowsScreen(prefs: Prefs, modifier: Modifier = Modifier, onAttention: (I
     var pinned by remember { mutableStateOf(prefs.pinnedWorkflows) }
     // The activity log, for everything (null id) or one workflow, with the filter it opens on.
     var log by remember { mutableStateOf<Pair<String?, LogFilter>?>(null) }
+    var calendarOpen by remember { mutableStateOf(false) }
 
     suspend fun load() {
         workflows = api.workflows().sortedBy { it.sortRank() }
@@ -190,6 +192,14 @@ fun WorkflowsScreen(prefs: Prefs, modifier: Modifier = Modifier, onAttention: (I
         return
     }
 
+    if (calendarOpen) {
+        CalendarScreen(api, modifier = modifier, onBack = {
+            calendarOpen = false
+            refresh()
+        })
+        return
+    }
+
     log?.let { (id, filter) ->
         key(id, filter) {
             ActivityLogScreen(api, modifier = modifier, workflowId = id, initialFilter = filter, onBack = {
@@ -204,6 +214,9 @@ fun WorkflowsScreen(prefs: Prefs, modifier: Modifier = Modifier, onAttention: (I
         ScreenHeader("Workflows", Modifier.padding(top = 16.dp), onRefresh = { refresh() }) {
             IconButton(onClick = { log = null to LogFilter.Runs }) {
                 Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Activity log")
+            }
+            IconButton(onClick = { calendarOpen = true }) {
+                Icon(Icons.Filled.DateRange, contentDescription = "Calendar")
             }
         }
         status?.let { Text(it, modifier = Modifier.padding(vertical = 4.dp), style = MaterialTheme.typography.bodyMedium) }

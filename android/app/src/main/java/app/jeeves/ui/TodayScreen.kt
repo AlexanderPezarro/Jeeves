@@ -37,6 +37,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -246,17 +247,24 @@ private fun SectionTitle(text: String) {
     Text(text, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 16.dp))
 }
 
-/** One thing Jeeves will do soon: when, what, and Cancel where it can be called off. */
+/**
+ * One thing Jeeves will do soon: when, what, and Cancel where it can be called off ([onCancel] null hides it).
+ * [showDay] false shows just the clock time, for lists already grouped by day; [dimmed] greys out
+ * schedules that won't run and labels them with their status.
+ */
 @Composable
-private fun ComingUpRow(item: UpcomingItem, onCancel: () -> Unit) {
+internal fun ComingUpRow(item: UpcomingItem, onCancel: (() -> Unit)? = null, showDay: Boolean = true, dimmed: Boolean = false) {
     val loud = item.kind == "reminder" && (item.level == "loud" || item.level == "alarm")
     Card(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().alpha(if (dimmed) 0.6f else 1f),
         colors = if (loud) CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer) else CardDefaults.cardColors(),
     ) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(localTime(item.at), style = MaterialTheme.typography.labelMedium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (showDay) localTime(item.at) else clockTime(item.at), style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                    if (dimmed) item.status?.let { StatusChip(it) }
+                }
                 val (title, sub) = when (item.kind) {
                     "schedule" -> "${item.workflow_id ?: "A workflow"} runs" to item.reason
                     "wait" -> "${item.workflow_id ?: "A workflow"} carries on" to item.next_step?.let { "at step $it" }
@@ -268,7 +276,7 @@ private fun ComingUpRow(item: UpcomingItem, onCancel: () -> Unit) {
                 Text(title, style = MaterialTheme.typography.bodyLarge)
                 sub?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline) }
             }
-            if ((item.kind == "wait" || item.kind == "followup" || item.kind == "reminder") && item.job_id != null) {
+            if (onCancel != null && (item.kind == "wait" || item.kind == "followup" || item.kind == "reminder") && item.job_id != null) {
                 TextButton(onClick = onCancel) { Text("Cancel") }
             }
         }
