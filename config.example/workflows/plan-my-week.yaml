@@ -1,7 +1,7 @@
 # Plans the week's dinners (and, if the exercise plugin is connected, fits training around them).
 # Runs on Sunday mornings; run it by hand from the web UI any time. Asking in chat works too: the
-# chat-reply workflow has the meals tools. This workflow writes nothing: it drafts a plan and messages
-# it, and chat-reply saves it (set_plan + create_shop) when I approve.
+# Jeeves (the chat) has the meals tools. This workflow writes nothing: it drafts a plan and messages
+# it, and Jeeves (the chat) saves it (set_plan + create_shop) when I approve.
 #
 # The tool list is an allowlist of exact names. Tools from a plugin that isn't connected (calendar,
 # exercise) are simply not offered, so this works with only the meals plugin.

@@ -34,6 +34,26 @@ describe("migration", () => {
     expect(again.listConversations({ archived: false })).toHaveLength(1);
     expect(again.sql.prepare("SELECT COUNT(*) AS n FROM conversations").get()).toEqual({ n: 1 });
   });
+
+  it("marks old incoming messages as picked up once, and new ones start unpicked", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "jeeves-db-")), "old.db");
+    const old = new Database(path);
+    old.exec(
+      "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, direction TEXT NOT NULL, text TEXT NOT NULL, items TEXT, run_id INTEGER, created_at TEXT NOT NULL);" +
+        "INSERT INTO messages (direction, text, created_at) VALUES ('out', 'a', '2026-01-01T00:00:00Z'), ('in', 'b', '2026-01-03T00:00:00Z');",
+    );
+    old.close();
+    const db = new Db(path);
+    expect(db.getMessage(2)?.picked_up_at).toBe("2026-01-03T00:00:00Z");
+    expect(db.getMessage(1)?.picked_up_at).toBeNull();
+    const fresh = db.addMessage("in", "new");
+    expect(fresh.picked_up_at).toBeNull();
+    db.markPickedUp(fresh.id, new Date("2026-02-01T00:00:00Z"));
+    db.markPickedUp(fresh.id, new Date("2026-03-01T00:00:00Z"));
+    expect(db.getMessage(fresh.id)?.picked_up_at).toBe("2026-02-01T00:00:00.000Z");
+    db.sql.close();
+    expect(new Db(path).getMessage(fresh.id)?.picked_up_at).toBe("2026-02-01T00:00:00.000Z");
+  });
 });
 
 describe("routing", () => {
@@ -44,7 +64,7 @@ describe("routing", () => {
     const id = res.json().conversation_id;
     expect(id).toEqual(expect.any(Number));
     await s.engine.idle();
-    expect(s.db.lastEvent("message.received", "9999")?.payload).toMatchObject({ conversation_id: id, text: "hello" });
+    expect(s.db.lastEvent("message.received", "9999")).toBeUndefined();
     expect(s.db.conversationMessages(id).map((m) => m.text)).toEqual(["hello", "Hi"]);
     expect(s.db.listConversations({ archived: false })).toHaveLength(1);
   });
@@ -123,14 +143,6 @@ describe("routing", () => {
     expect(s.db.listConversations({ archived: false })).toHaveLength(2);
   });
 
-  it("sends the 'nothing answered' notice to the user's conversation", async () => {
-    const s = setup({ workflows: [ARRIVE_HOME] });
-    const headers = await pair(s.app);
-    const id = (await post(s, headers, { text: "hello?" })).json().conversation_id;
-    await s.engine.idle();
-    expect(s.db.conversationMessages(id).map((m) => m.text)).toEqual(["hello?", expect.stringContaining("Nothing answered")]);
-  });
-
   it("does not create conversations in a dry run", async () => {
     const s = setup({ workflows: [MANUAL_PLAN], script: [send("a", "one"), done()] });
     await s.engine.runNow("manual-plan", { dryRun: true }).done;
@@ -165,7 +177,7 @@ describe("follow-ups", () => {
     const headers = await pair(s.app);
     const id = (await post(s, headers, { text: "remind me" })).json().conversation_id;
     await s.engine.idle();
-    expect(s.db.pendingJobs("followup")[0].payload).toMatchObject({ workflow_run_id: expect.any(Number) });
+    expect(s.db.pendingJobs("followup")[0].payload).toMatchObject({ conversation_id: id });
     await s.app.inject({ method: "PATCH", url: `/conversations/${id}`, headers, payload: { archived: true } });
     expect(s.db.getConversation(id)?.archived_at).not.toBeNull();
     s.clock.now = new Date(s.clock.now.getTime() + 31 * 60_000);
@@ -240,7 +252,8 @@ describe("titles", () => {
     const calls: string[] = [];
     const s = setup({ globals: { max_runs_per_day: 1 }, script: [done()], titles: async (t) => (calls.push(t), "T") });
     const headers = await pair(s.app);
-    await post(s, headers, { text: "one" }); // chat-reply uses the day's only run
+    // A workflow plan run uses the day's only run; chat doesn't count, but titles still respect the cap.
+    s.engine.handleEvent("manual.plan", {}, null);
     await s.engine.idle();
     await post(s, headers, { text: "two" });
     await s.engine.idle();

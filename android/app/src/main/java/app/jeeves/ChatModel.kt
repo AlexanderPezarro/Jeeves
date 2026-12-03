@@ -90,3 +90,46 @@ fun conversationList(convs: List<Conversation>, archived: Boolean = false, readU
     convs.filter { (it.archived_at != null) == archived }
         .sortedByDescending { it.last_message_at ?: "" }
         .map { ConversationRow(it, it.isUnread(readUpTo(it.id))) }
+
+/** The delivery state shown next to one of your own messages. */
+enum class Tick { Posting, Stored, PickedUp, Failed }
+
+/** A message being sent: shown at once with a negative [localId] until the server has stored it. */
+data class PendingSend(val localId: Long, val text: String, val createdAt: String, val failed: Boolean = false)
+
+fun PendingSend.asMessage(convId: Long?): ChatMessage =
+    ChatMessage(id = localId, direction = "in", text = text, created_at = createdAt, conversation_id = convId)
+
+/** The tick for [m]: null for Jeeves's own messages. [pending] is the unsent entry behind [m], if any. */
+fun tickFor(m: ChatMessage, pending: PendingSend?): Tick? = when {
+    m.direction != "in" -> null
+    pending?.failed == true -> Tick.Failed
+    pending != null -> Tick.Posting
+    m.picked_up_at != null -> Tick.PickedUp
+    else -> Tick.Stored
+}
+
+/** How long after sending we keep fast-polling for a pickup that never lands (an old server never sends one). */
+private const val PICKUP_WAIT_MINUTES = 10L
+
+/** Your stored messages that Jeeves hasn't picked up yet, and that are recent enough to still be waiting. */
+private fun awaitingPickup(messages: List<ChatMessage>, now: Instant): List<ChatMessage> =
+    messages.filter { m ->
+        m.direction == "in" && m.id > 0 && m.picked_up_at == null &&
+            try { Instant.parse(m.created_at).isAfter(now.minusSeconds(PICKUP_WAIT_MINUTES * 60)) } catch (_: Exception) { false }
+    }
+
+/**
+ * The id to ask the server for messages after. Normally the newest one we hold; while one of your
+ * messages is waiting to be picked up, from just before it, so the refreshed copy (with `picked_up_at`) comes back.
+ */
+fun pollAfter(messages: List<ChatMessage>, now: Instant): Long =
+    awaitingPickup(messages, now).minOfOrNull { it.id }?.let { it - 1 } ?: (messages.filter { it.id > 0 }.maxOfOrNull { it.id } ?: 0L)
+
+/** Poll quickly while a message waits to be picked up, otherwise every few seconds. */
+fun pollIntervalMs(messages: List<ChatMessage>, now: Instant): Long =
+    if (awaitingPickup(messages, now).isNotEmpty()) 2_000L else 5_000L
+
+/** [fresh] rows replace [old] rows with the same id; the result is oldest first. */
+fun mergeById(old: List<ChatMessage>, fresh: List<ChatMessage>): List<ChatMessage> =
+    (old.associateBy { it.id } + fresh.associateBy { it.id }).values.sortedBy { it.id }

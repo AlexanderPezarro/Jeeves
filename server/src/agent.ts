@@ -39,6 +39,13 @@ export interface WorkflowStore {
   listWorkflows(): { id: string; description: string | null; enabled: boolean; error: string | null; triggers: unknown[] }[];
   readWorkflow(id: string): { yaml: string; hash: string } | undefined;
   writeWorkflow(id: string, input: { yaml: string }, expectedHash: string | null | undefined): unknown;
+  setWorkflowEnabled(id: string, enabled: boolean): unknown;
+}
+
+/** A tool only some runs are offered (the chat assistant's), with its own handler. */
+export interface ExtraTool {
+  def: Anthropic.Beta.Messages.BetaTool;
+  call(input: Record<string, unknown>, ctx: { dryRun: boolean }): Promise<{ text: string; isError: boolean }>;
 }
 
 /** Reminders set from a Claude run are stored as reminder jobs under this "plugin" name. */
@@ -56,8 +63,8 @@ export function cleanTitle(raw: string): string | null {
 }
 
 export interface RunRequest {
-  /** Recorded with the run: "plan" for workflow steps; "reply" is kept for older runs. */
-  kind: "plan" | "reply";
+  /** Recorded with the run: "plan" for workflow steps, "chat" for the built-in assistant; "reply" is kept for older runs. */
+  kind: "plan" | "reply" | "chat";
   prompt: string;
   /** Overrides the global model for this run. */
   model?: string;
@@ -67,8 +74,8 @@ export interface RunRequest {
   history?: boolean;
   /** The conversation this run belongs to. Absent: the run's workflow run decides, creating one on its first message. */
   conversation_id?: number;
-  /** The incoming chat message, already in the prompt, so history leaves it out. */
-  exclude_message_id?: number;
+  /** The incoming chat messages, already in the prompt, so history leaves them out. */
+  exclude_message_ids?: number[];
   rule_id?: string;
   event_id?: number;
   workflow_run_id?: number;
@@ -76,6 +83,12 @@ export interface RunRequest {
   tools?: string[];
   /** Also offer the workflow tools (list_workflows, get_workflow, save_workflow). */
   workflows?: boolean;
+  /** Extra tools (with handlers) offered to this run only; workflow steps never pass them. */
+  extraTools?: ExtraTool[];
+  /** Appended to the system prompt under "Your instructions". */
+  instructions?: string;
+  /** An extra line of context placed after the date line. */
+  context?: string;
   /** Record messages and follow-ups instead of sending them, and only offer read-only plugin tools. */
   dryRun?: boolean;
 }
@@ -188,7 +201,7 @@ export const BUILTIN_TOOLS: Anthropic.Beta.Messages.BetaTool[] = [
   },
 ];
 
-/** Offered only to steps with `workflows: true` (the chat), since they change the user's automations. */
+/** Offered only to steps with `workflows: true` and to the chat assistant, since they change the user's automations. */
 export const WORKFLOW_TOOLS: Anthropic.Beta.Messages.BetaTool[] = [
   {
     name: "list_workflows",
@@ -238,7 +251,7 @@ id: work-go-home                # lowercase, digits, dashes; equals the file nam
 description: Nudge me to go home 8 hours after I get to work
 cooldown: daily                 # "daily" (default: fires at most once a local day) or minutes between fires, 0 for none
 triggers:
-  - event: wifi.connected       # or wifi.disconnected, message.received, manual.plan, a plugin event, ...
+  - event: wifi.connected       # or wifi.disconnected, manual.plan, a plugin event, ...
     when:                       # all optional
       ssid: Office WiFi         # a network name or a list (wifi events only)
       after: "07:00"            # local HH:MM
@@ -266,7 +279,7 @@ Conditions: \`{path, eq|ne|gt|gte|lt|lte|contains|exists}\`, or \`{all: [...]}\`
 Templates in text and prompts: \`{{event.<field>}}\` and \`{{steps.<id>.<field>}}\` only.
 The phone only reports Wi-Fi networks it is set to watch (the app's Wi-Fi trigger settings), so if a new
 workflow uses a network, remind the user to add it there if they haven't. Ask for the exact network name
-if you don't know it. Don't edit the workflow that is answering the user (chat-reply) unless they ask.`;
+if you don't know it.`;
 
 /** Guidance a plugin gives Claude about its tools (manifest `instructions`). */
 export interface PluginInstructions {
@@ -279,7 +292,7 @@ export interface PluginInstructions {
  * The system prompt: who Jeeves is and how it reaches the user, nothing domain-specific. What to do
  * comes from the workflow step's prompt; how to use a plugin's tools comes from that plugin.
  */
-export function systemPrompt(config: ResolvedConfig, plugins: PluginInstructions[] = [], opts: { workflows?: boolean } = {}): string {
+export function systemPrompt(config: ResolvedConfig, plugins: PluginInstructions[] = [], opts: { workflows?: boolean; instructions?: string } = {}): string {
   const common = [
     "You are Jeeves, a personal assistant that runs on the user's home server. You reach the user only",
     "through the send_message tool, which becomes a notification on their phone, so keep messages short,",
@@ -296,7 +309,8 @@ export function systemPrompt(config: ResolvedConfig, plugins: PluginInstructions
   const fromPlugins = plugins.flatMap((p) => ["", `## ${p.title} (plugin \`${p.plugin}\`)`, p.text.trim()]);
   const workflows = opts.workflows ? ["", WORKFLOW_GUIDE] : [];
   const about = config.about_me ? ["", "## About the user", config.about_me.trim()] : [];
-  return [...common, ...fromPlugins, ...workflows, ...about].join("\n");
+  const instructions = opts.instructions?.trim() ? ["", "## Your instructions", opts.instructions.trim()] : [];
+  return [...common, ...fromPlugins, ...workflows, ...about, ...instructions].join("\n");
 }
 
 /** Per-run state: which tools are allowed and, in a dry run, what would have been sent. */
@@ -308,6 +322,7 @@ interface RunScope {
   conversationId?: number;
   workflowRunId?: number;
   workflowId?: string;
+  extra: Map<string, ExtraTool>;
 }
 
 /**
@@ -320,6 +335,10 @@ export class Agent {
   private readonly titling = new Set<number>();
   /** In-flight title calls, so tests and shutdown can wait for them. */
   readonly pendingTitles = new Set<Promise<unknown>>();
+
+  get workflowStore(): WorkflowStore | undefined {
+    return this.deps.workflows;
+  }
 
   get notifier(): Notifier {
     return this.deps.notifier;
@@ -334,11 +353,12 @@ export class Agent {
   }
 
   /** Tools offered to Claude for this request: builtins plus plugin tools, filtered by allowlist and dry run. */
-  toolsFor(pluginTools: PluginTool[], req: Pick<RunRequest, "tools" | "dryRun" | "workflows">): Anthropic.Beta.Messages.BetaTool[] {
+  toolsFor(pluginTools: PluginTool[], req: Pick<RunRequest, "tools" | "dryRun" | "workflows" | "extraTools">): Anthropic.Beta.Messages.BetaTool[] {
     const allow = req.tools ? new Set(req.tools) : null;
     return [
       ...BUILTIN_TOOLS,
       ...(req.workflows && this.deps.workflows ? WORKFLOW_TOOLS : []),
+      ...(req.extraTools?.map((t) => t.def) ?? []),
       ...pluginTools
         .filter((t) => !req.dryRun || t.read_only)
         .map((t) => ({
@@ -354,7 +374,7 @@ export class Agent {
     const config = this.config;
     const local = localTime(this.now(), config.timezone);
 
-    if (db.runsOn(local.date) >= config.max_runs_per_day) {
+    if (req.kind !== "chat" && db.runsOn(local.date) >= config.max_runs_per_day) {
       console.warn(`Daily run cap (${config.max_runs_per_day}) reached; skipping ${req.kind} run`);
       return { runId: null, status: "capped", messagesSent: 0 };
     }
@@ -366,14 +386,16 @@ export class Agent {
     const offered = new Set(tools.map((t) => t.name.split("__")[0]));
     const system = systemPrompt(config, (plugins.instructions?.() ?? []).filter((p) => offered.has(p.plugin)), {
       workflows: tools.some((t) => WORKFLOW_TOOL_NAMES.has(t.name)),
+      instructions: req.instructions,
     });
 
-    const context = `It is ${local.weekday} ${local.date}, ${local.time} (${config.timezone}).`;
+    const context = [`It is ${local.weekday} ${local.date}, ${local.time} (${config.timezone}).`, req.context].filter(Boolean).join(" ");
     const conversationId = req.conversation_id ?? (req.workflow_run_id !== undefined ? db.conversationForWorkflowRun(req.workflow_run_id) ?? undefined : undefined);
     const history =
       req.history && conversationId
         ? db
-            .conversationMessages(conversationId, { excludeId: req.exclude_message_id })
+            .conversationMessages(conversationId)
+            .filter((m) => !req.exclude_message_ids?.includes(m.id))
             .map((m) => `${m.direction === "in" ? "User" : "Jeeves"}: ${m.text}`)
             .join("\n")
         : "";
@@ -388,7 +410,7 @@ export class Agent {
       input: userText,
       local_date: local.date,
     });
-    const scope: RunScope = { runId, dryRun: !!req.dryRun, allowed: new Set(tools.map((t) => t.name)), recorded: [], conversationId, workflowRunId: req.workflow_run_id, workflowId: req.rule_id };
+    const scope: RunScope = { runId, dryRun: !!req.dryRun, allowed: new Set(tools.map((t) => t.name)), recorded: [], conversationId, workflowRunId: req.workflow_run_id, workflowId: req.rule_id, extra: new Map((req.extraTools ?? []).map((t) => [t.def.name, t])) };
     const withRecorded = (r: RunResult): RunResult => (scope.dryRun ? { ...r, recorded: scope.recorded } : r);
 
     if (this.deps.cli) return withRecorded(await this.runCli({ model, effort, system }, scope, userText, tools));
@@ -513,6 +535,8 @@ export class Agent {
 
   private async callTool(name: string, input: Record<string, unknown>, scope: RunScope) {
     if (!scope.allowed.has(name)) return { text: `Tool ${name} is not available in this run`, isError: true };
+    const extra = scope.extra.get(name);
+    if (extra) return extra.call(input, { dryRun: scope.dryRun });
     if (name === "send_message") {
       type In = { title: string; steps: string[]; plugin?: string | null; item_id?: string | number | null; minutes?: number | null };
       const items: PlanItem[] = ((input.items ?? []) as In[]).map((i) => ({
@@ -603,7 +627,6 @@ export class Agent {
     if (name === "get_workflow") return current ? { text: current.yaml, isError: false } : { text: `No workflow ${id}.`, isError: true };
 
     if (current && !input.replace) return { text: `Workflow ${id} already exists. Pick another id, or set replace: true to overwrite it.`, isError: true };
-    if (id === scope.workflowId) return { text: `${id} is the workflow running this conversation; the user has to edit it in the app.`, isError: true };
     const yaml = String(input.yaml);
     if (scope.dryRun) {
       scope.recorded.push({ kind: "workflow", text: yaml, workflow_id: id });

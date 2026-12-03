@@ -307,7 +307,6 @@ export class WorkflowRunner {
         event_id: s.eventId ?? undefined,
         workflow_run_id: s.runId,
         conversation_id: db.conversationForWorkflowRun(s.runId) ?? undefined,
-        exclude_message_id: typeof s.tctx.event.message_id === "number" ? s.tctx.event.message_id : undefined,
         tools,
         model,
         effort,

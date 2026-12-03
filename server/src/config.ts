@@ -75,6 +75,15 @@ export const globalsSchema = z.object({
    * this is only a fallback for plugins without a manifest and is removed once one is found.
    */
   todo_plugin: z.string().optional(),
+  /** The built-in chat assistant. Optional; shown read-only in Settings (edit jeeves.yaml to change it). */
+  assistant: z
+    .object({
+      model: z.string().regex(/^claude-[a-z0-9.-]+$/).optional(),
+      effort: effortSchema.optional(),
+      instructions: z.string().optional(),
+    })
+    .strict()
+    .optional(),
   /** Legacy rules; migrated to workflows/ on startup. Ignored here. */
   rules: z.unknown().optional(),
 });
@@ -162,6 +171,11 @@ const scheduleTrigger = z
     when: whenSchema.optional(),
   })
   .strict();
+
+/** The event chat messages used to become. Chat is now answered by the built-in assistant. */
+const GONE_EVENT = "message.received";
+const GONE_EVENT_MESSAGE =
+  "message.received is gone: chat is now answered by Jeeves's built-in assistant, not a workflow. Remove this trigger (or the workflow).";
 
 export const triggerSchema = z.union([eventTrigger, scheduleTrigger]);
 export type Trigger = z.infer<typeof triggerSchema>;
@@ -352,6 +366,7 @@ export const workflowSchema = z
       });
     collect(wf.steps);
     const checkListener = (l: Listener, path: (string | number)[], anyStep: boolean) => {
+      if (l.event === GONE_EVENT) ctx.addIssue({ code: "custom", path: [...path, "event"], message: GONE_EVENT_MESSAGE });
       l.conditions?.forEach((c, ci) => {
         if (!c.path.startsWith("event")) ctx.addIssue({ code: "custom", path: [...path, "conditions", ci, "path"], message: "listener conditions can only check event.*" });
       });
@@ -373,6 +388,7 @@ export const workflowSchema = z
       });
     walkUntil(wf.steps, ["steps"]);
     wf.triggers.forEach((t, i) => {
+      if ("event" in t && t.event === GONE_EVENT) ctx.addIssue({ code: "custom", path: ["triggers", i, "event"], message: GONE_EVENT_MESSAGE });
       for (const c of t.when?.conditions ?? []) {
         if (!c.path.startsWith("event")) ctx.addIssue({ code: "custom", path: ["triggers", i, "when", "conditions"], message: "trigger conditions can only check event.*" });
       }

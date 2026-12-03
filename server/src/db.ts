@@ -161,6 +161,7 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["messages", "job_id", "INTEGER"],
   ["messages", "conversation_id", "INTEGER"],
   ["workflow_runs", "conversation_id", "INTEGER"],
+  ["messages", "picked_up_at", "TEXT"],
 ];
 
 /** Indexes on added columns: these can't live in SCHEMA because old databases get the columns later. */
@@ -253,6 +254,8 @@ export interface MessageRow {
   job_id: number | null;
   /** The conversation this message belongs to. */
   conversation_id: number | null;
+  /** When Jeeves's assistant started on this message (incoming messages only); null until then. */
+  picked_up_at: string | null;
 }
 
 export interface ConversationRow {
@@ -398,6 +401,16 @@ export class Db {
     }
     for (const ddl of ADDED_INDEXES) this.sql.exec(ddl);
     this.backfillConversations();
+    this.backfillPickedUp();
+  }
+
+  /** One-time: messages from before pickup tracking count as picked up when they were sent. */
+  private backfillPickedUp(): void {
+    if (this.getMeta("messages_picked_up_backfilled")) return;
+    this.sql.transaction(() => {
+      this.sql.prepare("UPDATE messages SET picked_up_at = created_at WHERE direction = 'in' AND picked_up_at IS NULL").run();
+      this.setMeta("messages_picked_up_backfilled", new Date().toISOString());
+    })();
   }
 
   /** One-time: messages from before conversations existed become one "Earlier chat". Idempotent. */
@@ -560,7 +573,7 @@ export class Db {
   }
 
   runsOn(localDate: string): number {
-    return (this.sql.prepare("SELECT COUNT(*) AS n FROM runs WHERE local_date = ? AND kind != 'title'").get(localDate) as { n: number }).n;
+    return (this.sql.prepare("SELECT COUNT(*) AS n FROM runs WHERE local_date = ? AND kind NOT IN ('title', 'chat')").get(localDate) as { n: number }).n;
   }
 
   recentRuns(limit = 20): unknown[] {
@@ -937,8 +950,13 @@ export class Db {
       if (conversation_id !== null) {
         this.sql.prepare("UPDATE conversations SET last_message_at = ?, archived_at = NULL WHERE id = ?").run(created_at, conversation_id);
       }
-      return { id: Number(info.lastInsertRowid), direction, text, items, run_id: runId, created_at, level, due_at, job_id, conversation_id } as MessageRow;
+      return { id: Number(info.lastInsertRowid), direction, text, items, run_id: runId, created_at, level, due_at, job_id, conversation_id, picked_up_at: null } as MessageRow;
     })();
+  }
+
+  /** Marks an incoming message as picked up by the assistant (once). */
+  markPickedUp(messageId: number, now = new Date()): void {
+    this.sql.prepare("UPDATE messages SET picked_up_at = ? WHERE id = ? AND picked_up_at IS NULL").run(now.toISOString(), messageId);
   }
 
   messagesAfter(afterId: number, limit = 100): MessageRow[] {
